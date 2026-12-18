@@ -16,15 +16,15 @@ index c0322858b3c3..8c2496b1e74b 100644
  	  ITE IT6263 LVDS to HDMI bridge chip driver.
  
 +config DRM_ITE_IT62633
-+        tristate "ITE IT6263 LVDS/HDMI bridge"
-+        depends on OF
-+        select DRM_DISPLAY_HDMI_STATE_HELPER
-+        select DRM_DISPLAY_HELPER
-+        select DRM_BRIDGE_CONNECTOR
-+        select DRM_KMS_HELPER
-+        select REGMAP_I2C
-+        help
-+          ITE IT6263 LVDS to HDMI bridge chip driver.
++	tristate "ITE IT62633 LVDS to HDMI bridge"
++	depends on OF
++	select DRM_DISPLAY_HDMI_STATE_HELPER
++	select DRM_DISPLAY_HELPER
++	select DRM_BRIDGE_CONNECTOR
++	select DRM_KMS_HELPER
++	select REGMAP_I2C
++	help
++	  ITE IT62633 LVDS to HDMI bridge chip driver.
 +
  config DRM_ITE_IT6505
  	tristate "ITE IT6505 DisplayPort bridge"
