@@ -31,6 +31,14 @@ SRC_URI:append:imx95-vvdn-som = " \
     file://imx95/0004-net-phy-realtek-rtl8251b-disable-phyad0.patch \
 "
 
+# --------------------------------------------------
+# Kernel configuration fragment (merged into .config by kernel-yocto)
+# --------------------------------------------------
+SRC_URI:append:imx95-vvdn-som = " file://imx95/vvdn-imx95-som.cfg"
+
+# Options that must be enabled in the final .config (checked after configure)
+VVDN_REQUIRED_KCONFIG:imx95-vvdn-som = "CONFIG_DRM_ITE_IT62633 CONFIG_DP83867_PHY CONFIG_CAN_FLEXCAN"
+
 # Copy the DTS into the kernel source and add it to the freescale DTB Makefile.
 do_configure:append:imx95-vvdn-som() {
     DTS_NAME="${VVDN_DTS_FILE}"
@@ -54,4 +62,11 @@ do_configure:append:imx95-vvdn-som() {
     fi
 
     bbnote "Installed VVDN DTS: ${DTS_NAME}"
+
+    # Warn if a required option did not make it into .config
+    for opt in ${VVDN_REQUIRED_KCONFIG}; do
+        if ! grep -Eq "^${opt}=(y|m)" "${B}/.config"; then
+            bbwarn "${opt} is not enabled in ${B}/.config (config fragment not merged?)"
+        fi
+    done
 }
