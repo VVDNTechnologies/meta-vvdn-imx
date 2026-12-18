@@ -11,6 +11,16 @@ VVDN_DTS_FILE:imx95-vvdn-som = "imx95-vvdn-smarc-som.dts"
 
 SRC_URI:append:imx95-vvdn-som = " file://imx95-vvdn-smarc-som.dts"
 
+# --------------------------------------------------
+# ITE IT62633 LVDS to HDMI bridge driver
+# --------------------------------------------------
+#  0001  driver source (drivers/gpu/drm/bridge/ite-it62633.c)
+#  0002  Kconfig / Makefile entries (CONFIG_DRM_ITE_IT62633)
+SRC_URI:append:imx95-vvdn-som = " \
+    file://imx95/0001-drm-bridge-add-ite-it62633-lvds-hdmi-driver.patch \
+    file://imx95/0002-drm-bridge-add-ite-it62633-kconfig-makefile.patch \
+"
+
 # Copy the DTS into the kernel source and add it to the freescale DTB Makefile.
 do_configure:append:imx95-vvdn-som() {
     DTS_NAME="${VVDN_DTS_FILE}"

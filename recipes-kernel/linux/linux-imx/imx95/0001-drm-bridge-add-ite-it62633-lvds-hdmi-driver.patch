@@ -1,0 +1,1636 @@
+From: srinavamani <srinavamani.a@vvdntech.in>
+Subject: [PATCH] drm/bridge: add ITE IT62633 LVDS to HDMI bridge driver
+
+Add a DRM bridge driver for the ITE IT62633 LVDS to HDMI bridge used
+on the VVDN i.MX95 SOM carrier (LVDS0 -> IT62633 -> HDMI-A). It is
+based on the ITE driver by Max Weng and adds DRM bridge support,
+HPD handling, EDID read over the bridge DDC and LVDS input format
+selection (SPWG or JEIDA).
+
+The device is matched with compatible "ite,it62633".
+
+Upstream-Status: Inappropriate [VVDN board specific]
+Signed-off-by: srinavamani <srinavamani.a@vvdntech.in>
+---
+Index: kernel-source/drivers/gpu/drm/bridge/ite-it62633.c
+===================================================================
+--- /dev/null
++++ kernel-source/drivers/gpu/drm/bridge/ite-it62633.c
+@@ -0,0 +1,1617 @@
++#include <crypto/hash.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/jiffies.h>
++#include <linux/media-bus-format.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_device.h>
++#include <linux/of_graph.h>
++#include <linux/of_irq.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/string.h>
++#include <sound/hdmi-codec.h>
++#include <video/videomode.h>
++/* VVDN */
++#include <drm/drm_bridge.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_of.h>
++#include <drm/drm_print.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_device.h>
++#include <drm/drm_crtc_helper.h>
++#include <drm/drm_edid.h>
++
++
++#define IT62633_VVDN_DRIVER_VERSION "imx95-v8-20260924"
++
++#define TX_I2C_ADDRESS (0x98 >> 1)     /* HDMI Transmitter I2C address */
++#define LVDSRX_I2C_ADDRESS (0xC0 >> 1) /* LVDS Receiver I2C address */
++#define REG_HDMITX_BANK 0x0F           /* HDMI Transmitter Bank Register */
++#define M_HDMITX_BANK 0x03
++
++#define HDMI_REG_SYS_STATUS     0x0E
++#define INT_ACTIVE              BIT(7)
++#define HPDETECT                BIT(6)
++#define RXSENDETECT             BIT(5)
++#define TXVIDSTABLE             BIT(4)
++#define CTSINTSTEP              0xC
++#define CLR_AUD_CTS             BIT(1)
++#define INTACTDONE              BIT(0)
++
++#define HDMI_REG_DDC_MASTER_CTRL    0x10
++#define MASTER_SEL_HOST             0x01
++#define HDMI_REG_DDC_HEADER         0x11
++#define DDC_ADDR                    0x50
++#define HDMI_REG_DDC_REQOFF         0x12
++#define HDMI_REG_DDC_REQCOUNT       0x13
++#define HDMI_REG_DDC_EDIDSEG        0x14
++#define HDMI_REG_DDC_CMD            0x15
++#define DDC_CMD_EDID_READ           0x03
++#define DDC_CMD_FIFO_CLR            0x09
++#define HDMI_REG_DDC_STATUS         0x16
++#define DDC_DONE                    BIT(7)
++#define DDC_ACT                     BIT(6)
++#define DDC_NOACK                   BIT(5)
++#define DDC_WAITBUS                 BIT(4)
++#define DDC_ARBILOSE                BIT(3)
++#define DDC_ERROR                   (DDC_NOACK | DDC_WAITBUS | DDC_ARBILOSE)
++#define HDMI_DDC_FIFO_SIZE          32
++#define HDMI_REG_DDC_READFIFO       0x17
++
++
++struct it62633 {
++        struct device *dev;
++        struct gpio_desc *reset_gpio;
++        struct i2c_client *lvdsrx_i2c;
++        struct i2c_client *tx_i2c;
++
++        struct regmap *lvdsrx_regmap;
++        struct regmap *tx_regmap;
++        bool dessc_en;
++	struct regmap *hdmi_regmap;
++        struct regmap *lvds_regmap;
++
++        struct delayed_work video_work;
++        int hdmitx_hpd_status;
++        int reset_count;
++        int hdmi_retry_count;
++        int lvdsrx_stable;
++
++        u32 pixel_clock_khz;
++
++	/* VVDN */
++        /* DRM bridge additions */
++	struct drm_bridge bridge;
++	struct drm_bridge *next_bridge;
++	struct drm_bridge *next;
++	struct drm_connector connector;
++	bool enabled;
++	struct drm_display_mode last_mode; /* optional */
++	bool is_hdmi;
++        bool hpd_enabled;
++        bool use_irq;
++        bool force_connected;
++        bool split_mode;
++        u8 lvds_rx_out_map;
++};
++
++/* VVDN */
++static inline struct it62633 *to_it62633(struct drm_bridge *b)
++{
++    return container_of(b, struct it62633, bridge);
++}
++
++/*static struct edid *it62633_get_edid(struct it62633 *it62633)
++{
++        struct edid *edid;
++
++        edid = drm_do_get_edid(&it6263->connector, it6263_read_edid, it6263);
++        if (!edid) {
++                dev_warn(&it6263->hdmi_i2c->dev, "Failed to read EDID\n");
++                return NULL;
++        }
++        it6263->is_hdmi = drm_detect_hdmi_monitor(edid);
++
++        return edid;
++
++}*/
++
++static bool it62633_hpd_is_connected_hw(struct it62633 *it62633)
++{
++        unsigned int status = 0;
++        int ret;
++
++        /*
++         * Keep the exact HPD interpretation used by the known-working
++         * i.MX94 VVDN driver: HDMI TX register 0x07, bit 1.
++         */
++        ret = regmap_read(it62633->tx_regmap, 0x07, &status);
++        if (ret) {
++                dev_err(it62633->dev,
++                        "failed to read HPD status reg07: %d\n", ret);
++                return false;
++        }
++
++        dev_dbg(it62633->dev, "HPD raw reg07=0x%02x connected=%u\n",
++                status, !!(status & 0x02));
++
++        return !!(status & 0x02);
++}
++
++static bool it62633_hpd_is_connected(struct it62633 *it62633)
++{
++        if (it62633->force_connected)
++                return true;
++
++        return it62633_hpd_is_connected_hw(it62633);
++}
++
++static void it62633_update_hpd_status(struct it62633 *it62633)
++{
++        bool connected = it62633_hpd_is_connected(it62633);
++
++        if (connected == it62633->hdmitx_hpd_status)
++                return;
++
++        dev_info(it62633->dev, "HPD state changed: %d -> %d\n",
++                 it62633->hdmitx_hpd_status, connected);
++
++        it62633->hdmitx_hpd_status = connected;
++
++        if (it62633->hpd_enabled)
++                drm_bridge_hpd_notify(
++                    &it62633->bridge,
++                    connected ? connector_status_connected :
++                                connector_status_disconnected);
++}
++
++/*static inline struct it6263 *connector_to_it62633(struct drm_connector *con)
++{
++        return container_of(con, struct it62633, connector);
++}*/
++
++/*static enum drm_connector_status
++it62633_bridge_detect(struct drm_bridge *bridge, bool force)
++{
++        struct it62633 *it62633 = to_it62633(bridge);
++
++        if (it62633->hdmitx_hpd_status)
++                return connector_status_connected;
++
++        return connector_status_disconnected;
++
++	// struct it62633 *it62633 = to_it62633(connector);
++        int i;
++
++        if (force) {
++                //
++                 * FIXME: We read status tens of times to workaround
++                 * cable detection failure issue at boot time on some
++                 * platforms.
++                 * Spin on this for up to one second.
++                 *
++                for (i = 0; i < 100; i++) {
++                        if (it62633_hpd_is_connected(it62633))
++                                return connector_status_connected;
++                        usleep_range(5000, 10000);
++                }
++        } else {
++                if (it62633_hpd_is_connected(it62633))
++                        return connector_status_connected;
++        }
++
++}*/
++
++static enum drm_connector_status
++it62633_bridge_detect(struct drm_bridge *bridge,
++                      struct drm_connector *connector)
++{
++        struct it62633 *it62633 = to_it62633(bridge);
++
++        if (it62633->force_connected)
++                return connector_status_connected;
++
++        return it62633_hpd_is_connected_hw(it62633) ?
++                connector_status_connected : connector_status_disconnected;
++}
++
++static int
++it62633_read_edid(void *data, u8 *buf, unsigned int block, size_t len)
++{
++        struct it62633 *it62633 = data;
++        struct regmap *regmap = it62633->hdmi_regmap ? it62633->hdmi_regmap :
++                                                     it62633->tx_regmap;
++        unsigned long timeout;
++        unsigned int status, count, val;
++        unsigned int segment = block >> 1;
++        unsigned int start = (block % 2) * EDID_LENGTH;
++        int ret;
++
++        ret = regmap_write(regmap, HDMI_REG_DDC_MASTER_CTRL, MASTER_SEL_HOST);
++        if (ret)
++                return ret;
++        ret = regmap_write(regmap, HDMI_REG_DDC_HEADER, DDC_ADDR << 1);
++        if (ret)
++                return ret;
++        ret = regmap_write(regmap, HDMI_REG_DDC_EDIDSEG, segment);
++        if (ret)
++                return ret;
++
++        while (len) {
++                ret = regmap_write(regmap, HDMI_REG_DDC_CMD, DDC_CMD_FIFO_CLR);
++                if (ret)
++                        return ret;
++
++                timeout = jiffies + msecs_to_jiffies(10);
++                do {
++                        ret = regmap_read(regmap, HDMI_REG_DDC_STATUS, &status);
++                        if (ret)
++                                return ret;
++                } while (!(status & DDC_DONE) && time_before(jiffies, timeout));
++
++                if (!(status & DDC_DONE)) {
++                        dev_err(it62633->dev, "failed to clear DDC FIFO\n");
++                        return -ETIMEDOUT;
++                }
++
++                count = len > HDMI_DDC_FIFO_SIZE ? HDMI_DDC_FIFO_SIZE : len;
++
++                ret = regmap_write(regmap, HDMI_REG_DDC_REQOFF, start);
++                if (ret)
++                        return ret;
++                ret = regmap_write(regmap, HDMI_REG_DDC_REQCOUNT, count);
++                if (ret)
++                        return ret;
++                ret = regmap_write(regmap, HDMI_REG_DDC_CMD, DDC_CMD_EDID_READ);
++                if (ret)
++                        return ret;
++
++                start += count;
++                len -= count;
++
++                timeout = jiffies + msecs_to_jiffies(250);
++                do {
++                        ret = regmap_read(regmap, HDMI_REG_DDC_STATUS, &status);
++                        if (ret)
++                                return ret;
++                        if (status & DDC_ERROR) {
++                                dev_err(it62633->dev,
++                                        "DDC error: status=0x%02x\n", status);
++                                return -EIO;
++                        }
++                } while (!(status & DDC_DONE) && time_before(jiffies, timeout));
++
++                if (!(status & DDC_DONE)) {
++                        dev_err(it62633->dev, "failed to read EDID\n");
++                        return -ETIMEDOUT;
++                }
++
++                for (; count > 0; count--) {
++                        ret = regmap_read(regmap, HDMI_REG_DDC_READFIFO, &val);
++                        if (ret)
++                                return ret;
++                        *(buf++) = val & 0xff;
++                }
++        }
++
++        return 0;
++}
++
++static int it62633_bridge_get_modes(struct drm_bridge *bridge,
++                                    struct drm_connector *connector)
++{
++        struct it62633 *it62633 = to_it62633(bridge);
++        const struct drm_edid *drm_edid;
++        struct drm_display_mode *mode;
++        int num_modes;
++
++        if (it62633_hpd_is_connected_hw(it62633)) {
++                drm_edid = drm_edid_read_custom(connector,
++                                                it62633_read_edid,
++                                                it62633);
++                drm_edid_connector_update(connector, drm_edid);
++
++                if (drm_edid) {
++                        it62633->is_hdmi =
++                            drm_detect_hdmi_monitor(drm_edid_raw(drm_edid));
++                        num_modes =
++                            drm_edid_connector_add_modes(connector);
++                        drm_edid_free(drm_edid);
++
++                        dev_info(it62633->dev,
++                                 "EDID read successful: %d mode(s), sink=%s\n",
++                                 num_modes,
++                                 it62633->is_hdmi ? "HDMI" : "DVI");
++
++                        if (num_modes > 0)
++                                return num_modes;
++                } else {
++                        dev_warn(it62633->dev,
++                                 "failed to read EDID, using fixed mode\n");
++                }
++        } else {
++                drm_edid_connector_update(connector, NULL);
++        }
++
++	mode = drm_mode_duplicate(connector->dev,
++			  &(struct drm_display_mode) {
++				.clock = 148500,
++				.hdisplay = 1920,
++				.hsync_start = 2008,
++				.hsync_end = 2052,
++				.htotal = 2200,
++				.vdisplay = 1080,
++				.vsync_start = 1084,
++				.vsync_end = 1089,
++				.vtotal = 1125,
++				.flags = DRM_MODE_FLAG_PHSYNC |
++					 DRM_MODE_FLAG_PVSYNC,
++				.type = DRM_MODE_TYPE_DRIVER |
++					DRM_MODE_TYPE_PREFERRED,
++			  });
++
++        if (!mode)
++                return 0;
++
++        drm_mode_set_name(mode);
++        drm_mode_probed_add(connector, mode);
++        dev_info(it62633->dev,
++                 "using fallback fixed mode 1920x1080@60\n");
++
++        return 1;
++}
++
++/* VVDN
++static inline struct it62633 *to_it62633(struct drm_bridge *b)
++{
++    return container_of(b, struct it62633, bridge);
++}
++*/
++/*static int it62633_bridge_attach(struct drm_bridge *bridge,
++                                 enum drm_bridge_attach_flags flags)
++{
++    struct it62633 *it = to_it62633(bridge);
++    int ret;
++
++    // downstream: hdmi-connector or another bridge
++    it->next_bridge = drm_of_get_next_bridge(it->dev->of_node, bridge);
++    if (IS_ERR(it->next_bridge)) {
++        ret = PTR_ERR(it->next_bridge);
++        dev_err(it->dev, "next bridge not found: %d\n", ret);
++        return ret;
++    }
++
++    ret = drm_bridge_attach(bridge->encoder, it->next_bridge, bridge, flags);
++    if (ret) {
++        dev_err(it->dev, "failed to attach next bridge: %d\n", ret);
++        return ret;
++    }
++
++    dev_info(it->dev, "DRM bridge attached\n");
++    return 0;
++}
++
++static int it62633_bridge_attach(struct drm_bridge *bridge,
++                                 enum drm_bridge_attach_flags flags)
++{
++	struct it62633 *it = to_it62633(bridge);
++
++
++    dev_info(it->dev, "IT62633 DRM bridge attached\n");
++
++    it62633_check_status(it62633);
++
++    dev_info(it->dev, "IT62633 drm check status\n");
++    return 0;
++}
++
++
++static const struct drm_bridge_funcs it62633_bridge_funcs = {
++    .attach = it62633_bridge_attach,
++    .detect = it62633_bridge_detect,
++    .get_edid = it62633_bridge_get_edid,
++    .get_modes = it62633_bridge_get_modes,
++};
++*/
++static const struct regmap_config it62633_lvds_regmap_config = {
++        .reg_bits = 8,
++        .val_bits = 8,
++        .max_register = 0xFF,
++        .cache_type = REGCACHE_NONE,
++};
++
++static int it62633_lvds_reg_read(struct it62633 *it62633, unsigned int reg)
++{
++        unsigned int val;
++        int err;
++        struct device *dev = it62633->dev;
++
++        err = regmap_read(it62633->lvdsrx_regmap, reg, &val);
++        if (err < 0) {
++                dev_err(
++                    dev, "read failed lvdsrxrx reg[0x%x] err: %d", reg, err);
++                return err;
++        }
++        return val;
++};
++
++static int it62633_lvds_reg_write(struct it62633 *it62633, unsigned int reg,
++                                  unsigned int val)
++{
++        int err;
++        struct device *dev = it62633->dev;
++
++        err = regmap_write(it62633->lvdsrx_regmap, reg, val);
++        if (err < 0) {
++                dev_err(dev,
++                        "write failed lvdsrxrx reg[0x%x] = 0x%x err = %d",
++                        reg,
++                        val,
++                        err);
++                return err;
++        }
++        return 0;
++};
++
++static int it62633_lvds_reg_set(struct it62633 *it62633, unsigned int reg,
++                                unsigned int mask, unsigned int val)
++{
++        int err;
++        struct device *dev = it62633->dev;
++
++        err = regmap_update_bits(it62633->lvdsrx_regmap, reg, mask, val);
++        if (err < 0) {
++                dev_err(
++                    dev,
++                    "write lvdsrxrx reg[0x%x] = 0x%x mask = 0x%x failed err %d",
++                    reg,
++                    val,
++                    mask,
++                    err);
++                return err;
++        }
++        return 0;
++};
++static const struct regmap_range it62633_tx_volatile_ranges[] = {
++        {.range_min = 0, .range_max = 0x2FF},
++};
++
++static const struct regmap_access_table it62633_tx_volatile_table = {
++        .yes_ranges = it62633_tx_volatile_ranges,
++        .n_yes_ranges = ARRAY_SIZE(it62633_tx_volatile_ranges),
++};
++static const struct regmap_range_cfg it62633_tx_regmap_ranges[] = {
++        {
++                .range_min = 0,
++                .range_max = 0x2FF,
++                .selector_reg = REG_HDMITX_BANK,
++                .selector_mask = M_HDMITX_BANK,
++                .selector_shift = 0,
++                .window_start = 0x00,
++                .window_len = 0x100,
++        },
++};
++
++static const struct regmap_config it62633_tx_regmap_config = {
++        .reg_bits = 8,
++        .val_bits = 8,
++        .volatile_table = &it62633_tx_volatile_table,
++        .ranges = it62633_tx_regmap_ranges,
++        .num_ranges = ARRAY_SIZE(it62633_tx_regmap_ranges),
++        .max_register = 0x2FF,
++        .cache_type = REGCACHE_NONE,
++};
++static unsigned int it62633_hdmi_reg_read(struct it62633 *it62633,
++                                          unsigned int reg)
++{
++        unsigned int val;
++        int err;
++        struct device *dev = it62633->dev;
++
++        err = regmap_read(it62633->tx_regmap, reg, &val);
++        if (err < 0) {
++                dev_err(dev, "read failed tx reg[0x%x] err: %d", reg, err);
++                return err;
++        }
++
++        return val;
++}
++static int it62633_hdmi_reg_write(struct it62633 *it62633, unsigned int reg,
++                                  unsigned int val)
++{
++        int err;
++        struct device *dev = it62633->dev;
++
++        err = regmap_write(it62633->tx_regmap, reg, val);
++
++        if (err < 0) {
++                dev_err(dev,
++                        "write failed tx reg[0x%x] = 0x%x err = %d",
++                        reg,
++                        val,
++                        err);
++                return err;
++        }
++
++        return 0;
++}
++
++static int it62633_hdmi_reg_set(struct it62633 *it62633, unsigned int reg,
++                                unsigned int mask, unsigned int val)
++{
++        int err;
++        struct device *dev = it62633->dev;
++
++        err = regmap_update_bits(it62633->tx_regmap, reg, mask, val);
++        if (err < 0) {
++                dev_err(dev,
++                        "write tx reg[0x%x] = 0x%x mask = 0x%x failed err %d",
++                        reg,
++                        val,
++                        mask,
++                        err);
++                return err;
++        }
++
++        return 0;
++}
++
++static int it62633_i2c_regmap_init(struct i2c_client *client,
++                                   struct it62633 *it62633)
++{
++        struct device *dev = it62633->dev;
++
++        it62633->tx_i2c = client;
++
++        it62633->lvdsrx_i2c =
++            devm_i2c_new_dummy_device(dev, client->adapter, LVDSRX_I2C_ADDRESS);
++        if (IS_ERR(it62633->lvdsrx_i2c)) {
++                dev_err(dev,
++                        "lvdsrx_i2c init failed: %ld\n",
++                        PTR_ERR(it62633->lvdsrx_i2c));
++                return PTR_ERR(it62633->lvdsrx_i2c);
++        }
++
++        it62633->tx_regmap =
++            devm_regmap_init_i2c(it62633->tx_i2c, &it62633_tx_regmap_config);
++        if (IS_ERR(it62633->tx_regmap)) {
++                dev_err(dev,
++                        "tx_regmap init failed: %ld\n",
++                        PTR_ERR(it62633->tx_regmap));
++                return PTR_ERR(it62633->tx_regmap);
++        }
++
++        it62633->lvdsrx_regmap = devm_regmap_init_i2c(
++            it62633->lvdsrx_i2c, &it62633_lvds_regmap_config);
++        if (IS_ERR(it62633->lvdsrx_regmap)) {
++                dev_err(dev,
++                        "lvdsrx_regmap init failed: %ld\n",
++                        PTR_ERR(it62633->lvdsrx_regmap));
++                return PTR_ERR(it62633->lvdsrx_regmap);
++        }
++
++        return 0;
++}
++
++static int it62633_lvds_get_video_stable_status(struct it62633 *it62633)
++{
++        unsigned int reg_38, reg_39;
++        int video_stable = 0;
++
++        reg_38 = it62633_lvds_reg_read(it62633, 0x38);
++        reg_39 = it62633_lvds_reg_read(it62633, 0x39);
++
++        dev_dbg(it62633->dev,
++                "LVDS RX Video Status: reg_38:0x%02x reg_39:0x%02x\n",
++                reg_38, reg_39);
++
++        if ((reg_38 & 0x10) && (reg_39 & 0x10)) {
++                video_stable = 1;
++                dev_dbg(it62633->dev, "LVDS video is stable (both channels)\n");
++        } else if (reg_38 & 0x10) {
++                video_stable = 1;
++                dev_dbg(it62633->dev, "LVDS video is stable (Ch0/1)\n");
++        } else {
++                dev_dbg(it62633->dev, "LVDS video is not stable\n");
++        }
++
++        return video_stable;
++}
++
++static void lvdsrx_enable_irq(struct it62633 *it62633)
++{
++        it62633_lvds_reg_write(it62633, 0x14, 0x00);
++        it62633_lvds_reg_write(it62633, 0x15, 0x01);
++
++        dev_dbg(it62633->dev,
++                "LVDS interrupts enabled - reg14:0x00, reg15:0x01\n");
++}
++
++static void lvdsrx_disable_irq(struct it62633 *it62633)
++{
++        it62633_lvds_reg_write(it62633, 0x14, 0x00);
++        it62633_lvds_reg_write(it62633, 0x15, 0x00);
++        it62633_lvds_reg_write(it62633, 0x10, 0xFF);
++        it62633_lvds_reg_write(it62633, 0x11, 0xFF);
++}
++
++static void lvdsrx_reset_dessc(struct it62633 *it62633)
++{
++        if (it62633->dessc_en) {
++                it62633_lvds_reg_set(it62633, 0x74, 0x01, 0x00);
++                it62633_lvds_reg_set(it62633, 0x74, 0x01, 0x01);
++        }
++}
++
++static void lvdsrx_reset_video(struct it62633 *it62633)
++{
++        dev_info(it62633->dev, "LVDS reset video...");
++
++        it62633_lvds_reg_set(it62633, 0x05, 0x06, 0x06);
++        it62633->lvdsrx_stable = 0;
++        /* Handle DeSSC reset if enabled */
++        if (it62633->dessc_en) {
++                it62633_lvds_reg_set(it62633, 0x74, 0x01, 0x00);
++                it62633_lvds_reg_set(it62633, 0x74, 0x01, 0x01);
++                lvdsrx_reset_dessc(it62633);
++        }
++
++        usleep_range(10000, 15000);
++
++        it62633_lvds_reg_set(it62633, 0x05, 0x06, 0x00);
++
++        dev_info(it62633->dev, "LVDS reset video completed");
++}
++
++static void it62633_lvds_irq_handler(struct it62633 *it62633)
++{
++		unsigned int reg10, reg11;
++
++        reg10 = it62633_lvds_reg_read(it62633, 0x10);
++        reg11 = it62633_lvds_reg_read(it62633, 0x11);
++
++        dev_dbg(it62633->dev,
++                "LVDS RX IRQ status: reg10:0x%02x reg11:0x%02x\n",
++                reg10, reg11);
++
++        it62633_lvds_reg_write(it62633, 0x10, reg10);
++        it62633_lvds_reg_write(it62633, 0x11, reg11);
++}
++
++static void hdmitx_irq_handler(struct it62633 *it62633)
++{
++        unsigned int reg12;
++
++        reg12 = it62633_hdmi_reg_read(it62633, 0x12);
++        it62633_hdmi_reg_write(it62633, 0x12, reg12);
++
++        dev_dbg(it62633->dev, "HDMI IRQ status: reg12:0x%02x\n", reg12);
++
++        if (reg12 & 0x01)
++                it62633_update_hpd_status(it62633);
++}
++
++static irqreturn_t it62633_int_threaded_handler(int irq, void *data)
++{
++        struct it62633 *it62633 = data;
++
++        cancel_delayed_work_sync(&it62633->video_work);
++        it62633_lvds_irq_handler(it62633);
++        hdmitx_irq_handler(it62633);
++        schedule_delayed_work(&it62633->video_work, 0);
++
++        return IRQ_HANDLED;
++}
++static int hdmitx_init(struct it62633 *it62633)
++{
++        it62633_hdmi_reg_set(it62633, 0x05, 0x01, 0x01);
++        usleep_range(1000, 2000);
++
++        it62633_hdmi_reg_set(it62633, 0x05, 0xFE, 0xEE);
++        it62633_hdmi_reg_set(it62633, 0x06, 0x03, 0x03);
++        it62633_hdmi_reg_set(it62633, 0x22, 0x80, 0x00);
++
++        it62633_hdmi_reg_set(it62633, 0x05, 0xFE, 0x00);
++
++        it62633_hdmi_reg_set(it62633, 0x25, 0x01, 0x00);
++        it62633_hdmi_reg_write(it62633, 0xFB, (LVDSRX_I2C_ADDRESS << 1) | 0x01);
++        it62633_hdmi_reg_set(it62633, 0x80, 0x80, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x84, 0x80, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x8E, 0x80, 0x00);
++        usleep_range(1000, 2000);
++        it62633_hdmi_reg_set(it62633, 0x80, 0x80, 0x80);
++        it62633_hdmi_reg_set(it62633, 0x84, 0x80, 0x80);
++        it62633_hdmi_reg_set(it62633, 0x35, 0x10, 0x10);
++        it62633_hdmi_reg_set(it62633, 0x35, 0x10, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x06, 0x02, 0x02);
++        it62633_hdmi_reg_set(it62633, 0x06, 0x02, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x35, 0x10, 0x10);
++        it62633_hdmi_reg_set(it62633, 0x35, 0x10, 0x00);
++        it62633_hdmi_reg_set(it62633, 0xFC, 0x01, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x21, 0x03, 0x01);
++
++        it62633_hdmi_reg_set(it62633, 0x20, 0x0E, 0x01);
++        it62633_hdmi_reg_set(it62633, 0x22, 0x06, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x24, 0x3F, 0x00);
++
++        it62633_hdmi_reg_set(it62633, 0x34, 0xC0, 0x80);
++        it62633_hdmi_reg_set(it62633, 0x35, 0x03, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x3A, 0xFC, 0xD0);
++
++        it62633_hdmi_reg_set(it62633, 0xA1, 0xF0, 0x40);
++        it62633_hdmi_reg_set(it62633, 0xBF, 0xC8, 0x80);
++        it62633_hdmi_reg_set(it62633, 0xC0, 0x10, 0x00);
++        it62633_hdmi_reg_set(it62633, 0xC3, 0x0F, 0x01);
++        it62633_hdmi_reg_set(it62633, 0x95, 0x80, 0x01);
++        it62633_hdmi_reg_set(it62633, 0x0C, 0x08, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x96, 0x77, 0x00);
++        it62633_hdmi_reg_set(it62633, 0xF0, 0x3F, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x0D, 0x07, 0x03);
++        it62633_hdmi_reg_set(it62633, 0xC0, 0x28, 0x20);
++        it62633_hdmi_reg_set(it62633, 0xCF, 0x7F, 0x48);
++        it62633_hdmi_reg_set(it62633, 0xF4, 0x77, 0x32);
++        it62633_hdmi_reg_set(it62633, 0xC5, 0x08, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x8E, 0x80, 0x00);
++
++        it62633_hdmi_reg_set(it62633, 0x19, 0xFF, 0x03);
++        return 0;
++}
++
++static int hdmitx_setup(struct it62633 *it62633)
++{
++        it62633_hdmi_reg_set(
++            it62633, 0xC0, 0x01, 0x00); /* DVI(0)/HDMI(1) mode */
++        it62633_hdmi_reg_set(it62633, 0xC1, 0x70, 0x00); /* 8Bit */
++        it62633_hdmi_reg_set(it62633, 0xA0, 0x03, 0x00); /* no CSC */
++        it62633_hdmi_reg_set(it62633, 0xC1, 0x01, 0x00); /* av mute clear */
++
++        return 0;
++}
++
++struct it62633_hdmi_afe_setting {
++        u32 clock;
++        u8 h2on_pll;
++        u8 drv_term_on;
++        u8 drv_rterm;
++        u8 drv_isw;
++        u8 drv_iswc;
++        u8 drv_pisw;
++        u8 drv_piswc;
++        u8 drv_iswp;
++        u8 drv_tpre;
++        u8 drv_nope;
++};
++
++static const struct it62633_hdmi_afe_setting hdmi_afe[4] = {
++        {.clock = 340000,
++         .h2on_pll = 1,
++         .drv_term_on = 1,
++         .drv_rterm = 0x5,
++         .drv_isw = 0x0,
++         .drv_iswc = 0xB,
++         .drv_pisw = 1,
++         .drv_piswc = 0,
++         .drv_iswp = 0x3,
++         .drv_tpre = 0x0,
++         .drv_nope = 0},
++
++        {.clock = 150000,
++         .h2on_pll = 0,
++         .drv_term_on = 1,
++         .drv_rterm = 0x1,
++         .drv_isw = 0x0,
++         .drv_iswc = 0x7,
++         .drv_pisw = 1,
++         .drv_piswc = 0,
++         .drv_iswp = 0x0,
++         .drv_tpre = 0x0,
++         .drv_nope = 1},
++
++        {.clock = 0,
++         .h2on_pll = 0,
++         .drv_term_on = 0,
++         .drv_rterm = 0x0,
++         .drv_isw = 0x0,
++         .drv_iswc = 0x3,
++         .drv_pisw = 1,
++         .drv_piswc = 0,
++         .drv_iswp = 0x0,
++         .drv_tpre = 0x0,
++         .drv_nope = 1},
++};
++
++static void hdmitx_afe_setup(struct it62633 *it62633, u32 pclk_khz)
++{
++        int i;
++        const struct it62633_hdmi_afe_setting *afe;
++        u32 vclk = pclk_khz;
++
++        /*
++         * Restore the vendor threshold selection used by the known-working
++         * i.MX94 driver.  148.5 MHz is below the >150 MHz threshold,
++         * so it uses the default AFE profile.
++         */
++        for (i = 0; i < ARRAY_SIZE(hdmi_afe); i++) {
++                if (vclk > hdmi_afe[i].clock || hdmi_afe[i].clock == 0)
++                        break;
++        }
++        afe = &hdmi_afe[i];
++
++        dev_info(it62633->dev,
++                 "HDMI AFE Config: vclk=%d, H2ON_PLL=%d, DRV_TERMON=%d, "
++                 "DRV_RTERM=0x%x",
++                 vclk,
++                 afe->h2on_pll,
++                 afe->drv_term_on,
++                 afe->drv_rterm);
++
++        /* Configure clock-dependent settings */
++        if (vclk > 100000) {
++                it62633_hdmi_reg_set(it62633, 0x81, 0x07, 0x04);
++                it62633_hdmi_reg_set(it62633, 0x84, 0x07, 0x04);
++        } else {
++                it62633_hdmi_reg_set(it62633, 0x81, 0x07, 0x03);
++                it62633_hdmi_reg_set(it62633, 0x84, 0x07, 0x03);
++        }
++
++        if (vclk > 162000) {
++                it62633_hdmi_reg_set(it62633, 0x88, 0x04, 0x04);
++        } else {
++                it62633_hdmi_reg_set(it62633, 0x88, 0x04, 0x00);
++        }
++
++        /* Configure AFE parameters */
++        it62633_hdmi_reg_set(it62633, 0x80, 0x08, (afe->h2on_pll << 3));
++        it62633_hdmi_reg_set(it62633, 0x83, 0x40, (afe->h2on_pll << 6));
++        it62633_hdmi_reg_set(it62633, 0x87, 0x1F, afe->drv_isw);
++        it62633_hdmi_reg_set(it62633,
++                             0x88,
++                             0xF0,
++                             ((afe->drv_piswc << 6) + (afe->drv_pisw << 4)));
++        it62633_hdmi_reg_set(
++            it62633,
++            0x89,
++            0xBF,
++            ((afe->drv_nope << 7) + (afe->drv_term_on << 5) + afe->drv_rterm));
++        it62633_hdmi_reg_set(it62633, 0x8A, 0x0F, afe->drv_tpre);
++        it62633_hdmi_reg_set(it62633, 0x8B, 0x1F, afe->drv_iswc);
++        it62633_hdmi_reg_set(it62633, 0x8D, 0x1F, afe->drv_iswp);
++
++        /* Configure PLL settings */
++        if (afe->h2on_pll) {
++                dev_info(it62633->dev, "Enter H2ON_PLL =%d", afe->h2on_pll);
++                it62633_hdmi_reg_set(
++                    it62633, 0x240, 0x8E, (0x80 | (0x01 << 1)));
++                it62633_hdmi_reg_set(it62633, 0x244, 0xF0, (0x02 << 4));
++                it62633_hdmi_reg_write(it62633, 0x246, 0x2F);
++                it62633_hdmi_reg_set(it62633, 0x247, 0x06, 0x06);
++                it62633_hdmi_reg_set(it62633, 0x83, 0x10, 0x10);
++                msleep(50);
++        } else {
++                it62633_hdmi_reg_set(it62633, 0x247, 0x06, 0x00);
++                it62633_hdmi_reg_set(it62633, 0x83, 0x10, 0x00);
++        }
++}
++
++static int hdmitx_reset_video(struct it62633 *it62633)
++{
++        it62633_hdmi_reg_set(it62633, 0x05, 0x04, 0x04);
++        it62633_hdmi_reg_set(it62633, 0x05, 0x04, 0x00);
++
++        return 0;
++}
++static int hdmitx_configure(struct it62633 *it62633, u32 pclk_khz)
++{
++        dev_info(it62633->dev,
++                 "Starting HDMI TX configuration with pclk=%d kHz",
++                 pclk_khz);
++
++        hdmitx_setup(it62633);
++        hdmitx_afe_setup(it62633, pclk_khz);
++        dev_info(it62633->dev, "HDMI TX configuration completed");
++        hdmitx_reset_video(it62633);
++
++        return 0;
++}
++
++static int hdmitx_enable_afe(struct it62633 *it62633)
++{
++        /*
++         * Match the known-working vendor sequence exactly: releasing the AFE
++         * is a full write of 0x00 to register 0x88.
++         */
++        return it62633_hdmi_reg_write(it62633, 0x88, 0x00);
++}
++
++static int hdmitx_disable_afe(struct it62633 *it62633)
++{
++        return it62633_hdmi_reg_write(it62633, 0x88, 0x03);
++}
++
++static bool hdmitx_get_video_stable_status(struct it62633 *it62633)
++{
++        unsigned int reg07;
++
++        /* Exact status test from the working i.MX94 VVDN driver. */
++        reg07 = it62633_hdmi_reg_read(it62633, 0x07);
++
++        dev_dbg(it62633->dev,
++                "HDMI TX video status: reg07=0x%02x stable_mask=0x%x\n",
++                reg07, reg07 & 0x18);
++
++        if ((reg07 & 0x18) == 0x18) {
++                //dev_info(it62633->dev, "HDMI video is stable\n");
++                return true;
++        }
++
++        return false;
++}
++
++static void it62633_dump_tx_status(struct it62633 *it62633,
++                                     const char *reason)
++{
++        unsigned int r07, r80, r81, r83, r84, r87, r88;
++        unsigned int r89, r8a, r8b, r8d, r8e;
++
++        r07 = it62633_hdmi_reg_read(it62633, 0x07);
++        r80 = it62633_hdmi_reg_read(it62633, 0x80);
++        r81 = it62633_hdmi_reg_read(it62633, 0x81);
++        r83 = it62633_hdmi_reg_read(it62633, 0x83);
++        r84 = it62633_hdmi_reg_read(it62633, 0x84);
++        r87 = it62633_hdmi_reg_read(it62633, 0x87);
++        r88 = it62633_hdmi_reg_read(it62633, 0x88);
++        r89 = it62633_hdmi_reg_read(it62633, 0x89);
++        r8a = it62633_hdmi_reg_read(it62633, 0x8a);
++        r8b = it62633_hdmi_reg_read(it62633, 0x8b);
++        r8d = it62633_hdmi_reg_read(it62633, 0x8d);
++        r8e = it62633_hdmi_reg_read(it62633, 0x8e);
++
++        dev_info(it62633->dev,
++                 "TX dump (%s): reg07=%02x HPD=%u stable=0x%x "
++                 "80=%02x 81=%02x 83=%02x 84=%02x 87=%02x 88=%02x "
++                 "89=%02x 8a=%02x 8b=%02x 8d=%02x 8e=%02x\n",
++                 reason, r07, !!(r07 & 0x02), r07 & 0x18,
++                 r80, r81, r83, r84, r87, r88, r89,
++                 r8a, r8b, r8d, r8e);
++}
++
++static void it62633_check_status(struct it62633 *it62633)
++{
++        int lvds_video_stable, hdmi_video_stable;
++
++        if (!it62633->hdmitx_hpd_status) {
++                dev_info(it62633->dev, "HPD is OFF - disabling HDMI TX");
++                hdmitx_disable_afe(it62633);
++                it62633->hdmi_retry_count = 0;
++                lvdsrx_disable_irq(it62633);
++                return;
++        }
++
++	dev_dbg(it62633->dev, "checking video status\n");
++        /* From here the HPD is ON!!!!!*/
++
++        lvds_video_stable = it62633_lvds_get_video_stable_status(it62633);
++
++        if (!lvds_video_stable) {
++                lvdsrx_disable_irq(it62633);
++                lvdsrx_reset_video(it62633);
++                schedule_delayed_work(&it62633->video_work,
++                                      msecs_to_jiffies(500));
++                return;
++        } else {
++                if (!it62633->lvdsrx_stable) {
++                        it62633->lvdsrx_stable = lvds_video_stable;
++                        dev_info(it62633->dev,
++                                 "LVDS video is stable, configuring HDMI TX");
++                        hdmitx_configure(it62633, it62633->pixel_clock_khz);
++
++                        /*
++                         * Do not wait for the TX-stable indication while the
++                         * AFE is still held in its disabled state.  Release
++                         * only the control bits and preserve the AFE tuning.
++                         */
++                        hdmitx_enable_afe(it62633);
++                        msleep(100);
++
++                        dev_info(it62633->dev,
++                                 "V8 vendor AFE applied; for 148.5MHz expect "
++                                 "87=00 88=00 89=80 8b=03");
++
++                        it62633_dump_tx_status(it62633,
++                                              "after HDMI configure/AFE enable");
++
++                        dev_info(it62633->dev,
++                                 "Configuring HDMI TX (hdmitx_setup + "
++                                 "hdmitx_afe_setup)");
++                }
++        }
++
++        hdmi_video_stable = hdmitx_get_video_stable_status(it62633);
++
++        if (!hdmi_video_stable) {
++                it62633->hdmi_retry_count++;
++
++                if (it62633->hdmi_retry_count == 1 ||
++                    !(it62633->hdmi_retry_count % 10))
++                        it62633_dump_tx_status(it62633, "TX not stable");
++
++                dev_dbg(it62633->dev,
++                         "HDMI video is not stable after "
++                         "configuration, (retry %d)",
++                         it62633->hdmi_retry_count);
++
++                schedule_delayed_work(&it62633->video_work,
++                                      msecs_to_jiffies(200));
++                return;
++        } else {
++                //dev_info(it62633->dev, "HDMI TX stable indication asserted\n");
++                it62633->hdmi_retry_count = 0;
++                hdmitx_enable_afe(it62633);
++                if (it62633->use_irq)
++                        lvdsrx_enable_irq(it62633);
++        }
++
++	dev_dbg(it62633->dev, "video status check complete\n");
++}
++
++static void lvdsrx_set_dessc(struct it62633 *it62633)
++{
++        u8 LvRxDeSSCCLKSel = 1;
++        it62633_lvds_reg_set(it62633, 0x05, 0x04, 0x04);
++        it62633_lvds_reg_set(it62633, 0x74, 0x03, 0x00);
++
++        if (it62633->dessc_en) {
++                it62633_lvds_reg_set(it62633, 0x97, 0x80, 0x80);
++                it62633_lvds_reg_set(it62633, 0x97, 0x4F, 0x03);
++                it62633_lvds_reg_set(it62633, 0x4E, 0x0C, 0x0C);
++                it62633_lvds_reg_set(it62633, 0x08, 0x04, 0x04);
++                it62633_lvds_reg_set(it62633, 0x71, 0x07, 0x04);
++                it62633_lvds_reg_set(it62633, 0x73, 0x07, 0x04);
++                it62633_lvds_reg_set(
++                    it62633, 0x74, 0x80, (LvRxDeSSCCLKSel << 7));
++                it62633_lvds_reg_set(it62633, 0x74, 0x03, 0x02);
++                it62633_lvds_reg_set(it62633, 0x74, 0x03, 0x03);
++                it62633_lvds_reg_set(it62633, 0x48, 0x20, 0x20);
++                it62633_lvds_reg_set(it62633, 0x3E, 0x20, 0x20);
++                it62633_lvds_reg_set(it62633, 0x3E, 0x20, 0x00);
++                it62633_lvds_reg_set(it62633, 0x05, 0x04, 0x00);
++        }
++}
++
++static void lvdsrx_init(struct it62633 *it62633)
++{
++        u8 LVDS_RxOutMap = it62633->lvds_rx_out_map; /* 0:JEIDA, 1:VESA */
++        u8 LVDS_RxColDep = 1; /* 0:6-bit, 1:8-bit, 2:10-bit */
++        u8 LVDS_RxSkewDis = 0;
++        u8 LVDS_RxChNum = 0;  /* 1:2ch, 2:4ch */
++        u8 LVDS_RxInSwap = 0; /* 0:Normal, 1:Swap */
++        u8 LVDS_RxStbDENum = 8;
++
++        u8 EnSSCHPCLKInv = 1;
++        u8 EnSSCLPCLKInv = 1;
++        u8 SSCHPCLKDly = 2;
++        u8 SSCLPCLKDly = 1;
++
++        /* Enable LVDS RX I2C address */
++        it62633_hdmi_reg_set(it62633, 0xFB, 0xFE, (LVDSRX_I2C_ADDRESS << 1));
++        it62633_hdmi_reg_set(it62633, 0xFB, 0x01, 0x01);
++
++        usleep_range(1000, 2000);
++
++        it62633_lvds_reg_set(it62633, 0x70, 0x01, 0x00);
++        it62633_lvds_reg_set(it62633, 0x72, 0x01, 0x00);
++        it62633_lvds_reg_set(it62633, 0x74, 0x01, 0x00);
++        usleep_range(1000, 2000);
++        it62633_lvds_reg_set(it62633, 0x05, 0x01, 0x01);
++        usleep_range(1000, 2000);
++        /* LVDS LINK Setting */
++        it62633_lvds_reg_set(it62633, 0x70, 0x03, 0x03);
++        it62633_lvds_reg_set(it62633, 0x72, 0x03, 0x00);
++
++        it62633_lvds_reg_set(it62633,
++                             0x08,
++                             0x7B,
++                             ((LVDS_RxOutMap << 6) | (LVDS_RxColDep << 4) |
++                              (LVDS_RxSkewDis << 3) | LVDS_RxChNum));
++        it62633_lvds_reg_set(it62633, 0x09, 0x0C, (LVDS_RxInSwap << 3));
++        it62633_lvds_reg_set(it62633,
++                             0x20,
++                             0x3F,
++                             ((EnSSCHPCLKInv << 5) | (EnSSCLPCLKInv << 4) |
++                              (SSCHPCLKDly << 2) | SSCLPCLKDly));
++        it62633_lvds_reg_set(it62633, 0x4B, 0x1F, LVDS_RxStbDENum);
++        if (it62633->dessc_en)
++                lvdsrx_set_dessc(it62633);
++}
++
++static void it62633_init_all(struct it62633 *it62633)
++{
++        hdmitx_init(it62633);
++        lvdsrx_init(it62633);
++        lvdsrx_reset_video(it62633);
++}
++static int it62633_parse_dt(struct it62633 *it62633)
++{
++        struct device *dev = it62633->dev;
++        const char *data_mapping;
++        int ret;
++
++        /* Parse pixel clock configuration */
++        ret = of_property_read_u32(
++            dev->of_node, "pixel-clock-khz", &it62633->pixel_clock_khz);
++        if (ret) {
++                dev_info(
++                    dev,
++                    "pixel-clock-khz not specified, using default 148500 kHz");
++        } else {
++                dev_info(dev,
++                         "Configured pixel clock: %d kHz",
++                         it62633->pixel_clock_khz);
++        }
++
++        ret = of_property_read_string(dev->of_node,
++                                      "data-mapping",
++                                      &data_mapping);
++        if (!ret) {
++                if (!strcmp(data_mapping, "jeida-24"))
++                        it62633->lvds_rx_out_map = 0;
++                else if (!strcmp(data_mapping, "vesa-24"))
++                        it62633->lvds_rx_out_map = 1;
++                else
++                        return dev_err_probe(
++                            dev,
++                            -EINVAL,
++                            "unsupported data-mapping '%s'\n",
++                            data_mapping);
++        }
++
++        /*
++         * Bring-up override for boards where the IT62633 HPD path is not
++         * yet reporting high.  This allows DRM to program the LDB and send
++         * LVDS so the bridge input can lock.  Remove the property once the
++         * physical HPD path is verified.
++         */
++        it62633->force_connected =
++                of_property_read_bool(dev->of_node, "vvdn,force-connected");
++        if (it62633->force_connected)
++                dev_warn(dev,
++                         "VVDN FORCE-CONNECTED enabled: DRM detect will report connected\n");
++
++        return 0;
++}
++
++static int it62633_identity(struct it62633 *it62633)
++{
++        unsigned int reg00, reg01, reg02, reg03;
++
++        reg00 = it62633_hdmi_reg_read(it62633, 0x00);
++        reg01 = it62633_hdmi_reg_read(it62633, 0x01);
++        reg02 = it62633_hdmi_reg_read(it62633, 0x02);
++        reg03 = it62633_hdmi_reg_read(it62633, 0x03);
++
++        if (reg00 == 0x54 && reg01 == 0x49 && reg02 == 0x64 && reg03 == 0x62) {
++                return 0;
++        } else {
++                return -EINVAL;
++        }
++}
++static int it62633_poweron(struct it62633 *it62633)
++{
++        it62633_hdmi_reg_set(it62633, 0x25, 0x01, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x25, 0x0E, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x26, 0x31, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x86, 0x08, 0x08);
++        it62633_hdmi_reg_set(it62633, 0x8E, 0xC0, 0x40);
++        it62633_hdmi_reg_set(it62633, 0x88, 0x08, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x88, 0x02, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x84, 0x60, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x81, 0x80, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x247, 0x03, 0x02);
++        it62633_hdmi_reg_set(it62633, 0x80, 0x80, 0x80);
++        it62633_hdmi_reg_set(it62633, 0x84, 0x80, 0x80);
++
++        /* it62633_lvds_reg_set(it62633, 0x70, 0x03, 0x03); */
++        /* it62633_lvds_reg_set(it62633, 0x72, 0x03, 0x00); */
++
++        return 0;
++}
++
++static void it62633_poweroff(struct it62633 *it62633)
++{
++        it62633_lvds_reg_set(it62633, 0x97, 0x4F, 0x08);
++        it62633_lvds_reg_set(it62633, 0x21, 0x02, 0x02);
++        it62633_hdmi_reg_set(it62633, 0x88, 0x01, 0x01);
++        it62633_hdmi_reg_set(it62633, 0x84, 0x80, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x80, 0x80, 0x00);
++        usleep_range(3000, 5000);
++        it62633_hdmi_reg_set(it62633, 0x8E, 0x40, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x88, 0x08, 0x08);
++        it62633_hdmi_reg_set(it62633, 0x88, 0x02, 0x02);
++        it62633_hdmi_reg_set(it62633, 0x84, 0x60, 0x60);
++        it62633_hdmi_reg_set(it62633, 0x81, 0x80, 0x80);
++        it62633_hdmi_reg_set(it62633, 0x247, 0x03, 0x01);
++        it62633_hdmi_reg_set(it62633, 0x86, 0x08, 0x00);
++        it62633_hdmi_reg_set(it62633, 0x25, 0x0E, 0x0E);
++        it62633_hdmi_reg_set(it62633, 0x26, 0x31, 0x31);
++        it62633_hdmi_reg_set(it62633, 0xFC, 0x01, 0x00);
++}
++
++static void it62633_video_check_work(struct work_struct *work)
++{
++        struct it62633 *it62633 =
++            container_of(to_delayed_work(work), struct it62633, video_work);
++
++        it62633_update_hpd_status(it62633);
++
++        /*
++         * The i.MX95 LDB/PHY feeding this bridge must already be running.
++         * Do not run the LVDS/HDMI video sequence from probe/attach time.
++         */
++        if (!it62633->enabled)
++                return;
++
++        it62633_check_status(it62633);
++
++        if (!it62633->use_irq && it62633->enabled)
++                schedule_delayed_work(&it62633->video_work,
++                                      msecs_to_jiffies(1000));
++}
++
++static void it62633_init_vals(struct it62633 *it62633)
++{
++        it62633->pixel_clock_khz = 148500; /* Default pixel clock */
++        it62633->dessc_en = false;         /* Default DeSSC disabled */
++        it62633->hdmitx_hpd_status = 0;
++        it62633->lvds_rx_out_map = 0;       /* Default JEIDA-24 */
++        it62633->force_connected = false;
++        it62633->enabled = false;
++}
++
++static int it62633_bridge_attach(struct drm_bridge *bridge,
++                                 struct drm_encoder *encoder,
++                                 enum drm_bridge_attach_flags flags)
++{
++        struct it62633 *it = to_it62633(bridge);
++
++        dev_info(it->dev, "IT62633 DRM bridge attached\n");
++
++        it->hdmitx_hpd_status = it62633_hpd_is_connected(it);
++        dev_info(it->dev, "initial HPD state = %d\n", it->hdmitx_hpd_status);
++
++        dev_info(it->dev,
++                 "bridge attached; video programming deferred to atomic_enable\n");
++        return 0;
++}
++
++static void it62633_bridge_hpd_enable(struct drm_bridge *bridge)
++{
++        to_it62633(bridge)->hpd_enabled = true;
++}
++
++static void it62633_bridge_hpd_disable(struct drm_bridge *bridge)
++{
++        to_it62633(bridge)->hpd_enabled = false;
++}
++
++static enum drm_mode_status
++it62633_bridge_mode_valid(struct drm_bridge *bridge,
++                          const struct drm_display_info *info,
++                          const struct drm_display_mode *mode)
++{
++        /*
++         * IT62633 supports LVDS input link clock up to 150 MHz.
++         * 1920x1080@60 is 148.5 MHz and is valid in 1-link mode.
++         */
++        if (!mode->clock)
++                return MODE_NOCLOCK;
++
++        if (mode->clock > 150000)
++                return MODE_CLOCK_HIGH;
++
++        return MODE_OK;
++}
++
++static void
++it62633_bridge_atomic_enable(struct drm_bridge *bridge,
++                             struct drm_atomic_state *state)
++{
++        struct it62633 *it = to_it62633(bridge);
++        struct drm_connector *connector = NULL;
++        struct drm_connector_state *conn_state = NULL;
++        struct drm_crtc_state *crtc_state = NULL;
++        const struct drm_display_mode *mode = NULL;
++
++        /*
++         * Linux DRM calls atomic_enable() after the preceding encoder has
++         * been enabled. On i.MX95 this means DPU -> Pixel Interleaver ->
++         * LDB -> LVDS PHY should already be producing the input clock/timing.
++         */
++        connector = drm_atomic_get_new_connector_for_encoder(state,
++                                                              bridge->encoder);
++        if (connector)
++                conn_state = drm_atomic_get_new_connector_state(state,
++                                                                 connector);
++
++        if (conn_state && conn_state->crtc)
++                crtc_state = drm_atomic_get_new_crtc_state(state,
++                                                            conn_state->crtc);
++
++        if (crtc_state)
++                mode = &crtc_state->adjusted_mode;
++
++        if (mode && mode->clock) {
++                it->pixel_clock_khz = mode->clock;
++                it->last_mode = *mode;
++
++                dev_info(it->dev,
++                         "atomic_enable: adjusted mode %dx%d clock=%d kHz "
++                         "htotal=%d vtotal=%d flags=0x%x\n",
++                         mode->hdisplay, mode->vdisplay, mode->clock,
++                         mode->htotal, mode->vtotal, mode->flags);
++        } else {
++                dev_warn(it->dev,
++                         "atomic_enable: no adjusted mode; using %u kHz\n",
++                         it->pixel_clock_khz);
++        }
++
++        cancel_delayed_work_sync(&it->video_work);
++
++        it->enabled = true;
++        it->lvdsrx_stable = 0;
++        it->hdmi_retry_count = 0;
++        it->reset_count = 0;
++
++        /*
++         * Authoritative video initialization is performed here, while the
++         * upstream i.MX95 LVDS clock/timing is active.
++         */
++        it62633_init_all(it);
++
++        /*
++         * Give the i.MX95 LDB/PHY and IT62633 LVDS CDR/PLL time to settle.
++         */
++        msleep(120);
++
++        it->hdmitx_hpd_status = it62633_hpd_is_connected(it);
++
++        dev_info(it->dev,
++                 "atomic_enable: HPD=%d force-connected=%d; start video work\n",
++                 it->hdmitx_hpd_status, it->force_connected);
++
++        schedule_delayed_work(&it->video_work, msecs_to_jiffies(100));
++}
++
++static void
++it62633_bridge_atomic_disable(struct drm_bridge *bridge,
++                              struct drm_atomic_state *state)
++{
++        struct it62633 *it = to_it62633(bridge);
++
++        it->enabled = false;
++        cancel_delayed_work_sync(&it->video_work);
++
++        hdmitx_disable_afe(it);
++        it->lvdsrx_stable = 0;
++        it->hdmi_retry_count = 0;
++        it->reset_count = 0;
++
++        dev_info(it->dev, "atomic_disable: HDMI AFE disabled\n");
++}
++
++static u32 *
++it62633_atomic_get_input_bus_fmts(struct drm_bridge *bridge,
++                                 struct drm_bridge_state *bridge_state,
++                                 struct drm_crtc_state *crtc_state,
++                                 struct drm_connector_state *conn_state,
++                                 u32 output_fmt,
++                                 unsigned int *num_input_fmts)
++{
++        struct it62633 *it62633 = to_it62633(bridge);
++        u32 *input_fmts;
++
++        *num_input_fmts = 0;
++
++        input_fmts = kmalloc(sizeof(*input_fmts), GFP_KERNEL);
++        if (!input_fmts)
++                return NULL;
++
++        /*
++         * This is the LVDS wire format between the i.MX LDB output and the
++         * IT62633 input. Keep it synchronized with the receiver mapping
++         * programmed by lvdsrx_init().
++         */
++        input_fmts[0] = it62633->lvds_rx_out_map ?
++                MEDIA_BUS_FMT_RGB888_1X7X4_SPWG :
++                MEDIA_BUS_FMT_RGB888_1X7X4_JEIDA;
++        *num_input_fmts = 1;
++
++        return input_fmts;
++}
++
++static const struct drm_bridge_funcs it62633_bridge_funcs = {
++    .attach = it62633_bridge_attach,
++    .detect = it62633_bridge_detect,
++    .get_modes = it62633_bridge_get_modes,
++    .mode_valid = it62633_bridge_mode_valid,
++    .hpd_enable = it62633_bridge_hpd_enable,
++    .hpd_disable = it62633_bridge_hpd_disable,
++
++    .atomic_enable = it62633_bridge_atomic_enable,
++    .atomic_disable = it62633_bridge_atomic_disable,
++    .atomic_reset = drm_atomic_helper_bridge_reset,
++    .atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
++    .atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
++    .atomic_get_input_bus_fmts = it62633_atomic_get_input_bus_fmts,
++};
++
++static int it62633_probe(struct i2c_client *client)
++{
++        struct device *dev = &client->dev;
++        struct it62633 *it62633;
++        int ret = 0;
++
++        it62633 = devm_drm_bridge_alloc(dev, struct it62633, bridge,
++                                        &it62633_bridge_funcs);
++        if (IS_ERR(it62633))
++                return PTR_ERR(it62633);
++
++        dev_info(dev, "VVDN IT62633 driver %s (i.MX94 vendor flow + i.MX95 atomic DRM)\n",
++                 IT62633_VVDN_DRIVER_VERSION);
++
++        it62633->dev = dev;
++        it62633_init_vals(it62633);
++        i2c_set_clientdata(client, it62633);
++
++        it62633->reset_gpio =
++            devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++        if (IS_ERR(it62633->reset_gpio))
++                return dev_err_probe(
++                    dev,
++                    PTR_ERR(it62633->reset_gpio),
++                    "failed to get reset GPIO\n");
++
++        if (it62633->reset_gpio) {
++                usleep_range(10000, 12000);
++                gpiod_set_value_cansleep(it62633->reset_gpio, 0);
++                msleep(100);
++        }
++
++        /* Parse device tree configuration */
++        ret = it62633_parse_dt(it62633);
++        if (ret) {
++                dev_err(dev, "Failed to parse device tree: %d\n", ret);
++                return ret;
++        }
++
++        ret = it62633_i2c_regmap_init(client, it62633);
++        if (ret != 0)
++                return ret;
++
++        it62633->hdmi_regmap = it62633->tx_regmap;
++        it62633->lvds_regmap = it62633->lvdsrx_regmap;
++
++        ret = it62633_poweron(it62633);
++        if (ret) {
++                dev_err(dev, "poweron failed: %d\n", ret);
++                return ret;
++        }
++        msleep(2000);
++
++        ret = it62633_identity(it62633);
++        if (ret != 0) {
++                dev_info(dev, "it62633 device is not found.\n");
++                return -ENODEV;
++        }
++        dev_info(it62633->dev, "it62633 device found.");
++
++        INIT_DELAYED_WORK(&it62633->video_work, it62633_video_check_work);
++
++        if (client->irq > 0) {
++                ret = devm_request_threaded_irq(
++                    dev,
++                    client->irq,
++                    NULL,
++                    it62633_int_threaded_handler,
++                    IRQF_ONESHOT | IRQF_NO_AUTOEN,
++                    "it62633-intp",
++                    it62633);
++                if (ret) {
++                        dev_err(dev,
++                                "Failed to request INTP threaded IRQ: %d\n",
++                                ret);
++                        return ret;
++                }
++
++                it62633->use_irq = true;
++        } else {
++                dev_warn(dev,
++                         "no valid INTP IRQ; using DRM detect mode\n");
++        }
++
++        /*
++         * Early init enables/configures the IT62633 secondary LVDS I2C block.
++         * The complete video setup is repeated in atomic_enable(), after the
++         * i.MX95 LDB/PHY is guaranteed to be running.
++         */
++        it62633_init_all(it62633);
++        dev_info(dev,
++                 "probe init complete; final video init deferred to atomic_enable\n");
++        dev_info(dev, "raw HPD after init = %d, force-connected = %d\n",
++                 it62633_hpd_is_connected_hw(it62633),
++                 it62633->force_connected);
++        it62633->hdmitx_hpd_status = it62633_hpd_is_connected(it62633);
++        dev_info(dev, "effective HPD after init = %d\n",
++                 it62633->hdmitx_hpd_status);
++
++        if (it62633->use_irq) {
++                lvdsrx_enable_irq(it62633);
++                enable_irq(client->irq);
++        } else {
++                lvdsrx_disable_irq(it62633);
++        }
++
++	it62633->bridge.of_node = it62633->dev->of_node;
++	it62633->bridge.ops = DRM_BRIDGE_OP_DETECT |
++			      DRM_BRIDGE_OP_MODES;
++	if (it62633->use_irq && !it62633->force_connected)
++		it62633->bridge.ops |= DRM_BRIDGE_OP_HPD;
++	it62633->bridge.type = DRM_MODE_CONNECTOR_HDMIA; /* output is HDMI */
++	it62633->bridge.vendor = "ITE";
++	it62633->bridge.product = "IT62633";
++	ret = devm_drm_bridge_add(dev, &it62633->bridge);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to register DRM bridge\n");
++
++	dev_info(it62633->dev, "registered as DRM bridge\n");
++
++        dev_info(dev, "it62633 probe ok\n");
++	i2c_set_clientdata(client, it62633);
++        return 0;
++}
++
++static void it62633_remove(struct i2c_client *client)
++{
++        struct it62633 *it62633 = i2c_get_clientdata(client);
++
++        if (it62633->use_irq)
++                disable_irq(client->irq);
++
++        lvdsrx_disable_irq(it62633);
++
++        cancel_delayed_work_sync(&it62633->video_work);
++        it62633_poweroff(it62633);
++}
++
++static const struct of_device_id it62633_of_match[] = {
++        {.compatible = "ite,it62633"}, {}};
++
++MODULE_DEVICE_TABLE(of, it62633_of_match);
++
++static const struct i2c_device_id it62633_i2c_id[] = {{"it62633", 0}, {}};
++MODULE_DEVICE_TABLE(i2c, it62633_i2c_id);
++
++static struct i2c_driver it62633_driver = {
++        .driver =
++            {
++                    .name = "it62633",
++                    .of_match_table = it62633_of_match,
++            },
++        .probe = it62633_probe,
++        .remove = it62633_remove,
++        .id_table = it62633_i2c_id,
++};
++
++module_i2c_driver(it62633_driver);
++
++MODULE_AUTHOR("Max Weng <Max.Weng@ite.com.tw>");
++MODULE_DESCRIPTION("it62633 lvds to hdmi driver");
++MODULE_VERSION(IT62633_VVDN_DRIVER_VERSION);
++MODULE_LICENSE("GPL v2");
