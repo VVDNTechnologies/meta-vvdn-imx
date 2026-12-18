@@ -21,6 +21,16 @@ SRC_URI:append:imx95-vvdn-som = " \
     file://imx95/0002-drm-bridge-add-ite-it62633-kconfig-makefile.patch \
 "
 
+# --------------------------------------------------
+# Ethernet: ENETC port 2 with carrier RTL8251B PHY (2500BASE-X)
+# --------------------------------------------------
+#  0003  ENETC4 / XPCS / Realtek RTL8251B 2500BASE-X rate adaptor
+#  0004  RTL8251B: optionally stop answering on MDIO address 0
+SRC_URI:append:imx95-vvdn-som = " \
+    file://imx95/0003-net-enetc4-xpcs-realtek-rtl8251b-2500basex.patch \
+    file://imx95/0004-net-phy-realtek-rtl8251b-disable-phyad0.patch \
+"
+
 # Copy the DTS into the kernel source and add it to the freescale DTB Makefile.
 do_configure:append:imx95-vvdn-som() {
     DTS_NAME="${VVDN_DTS_FILE}"
