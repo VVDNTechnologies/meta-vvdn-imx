@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 /*
  * Copyright 2024 NXP
+ * Copyright 2026 VVDN Technologies
  *
- * VVDN custom i.MX95 SOM/carrier bring-up configuration.
+ * VVDN i.MX95 SMARC SOM on the VVDN carrier board.
+ * Based on the NXP i.MX95 19x19 EVK device tree.
  *
- * Enabled for this stage:
- *   - LPUART1 debug console
- *   - USDHC1 eMMC boot/rootfs
- *   - PCIe-A / PCIe-B
- *   - USB2 / USB3 host
- *   - USDHC2 microSD (conservative 3.3 V bring-up)
+ * Enabled:
+ *   - LPUART1 debug console, LPUART3 RS485, LPUART8 RS232
+ *   - USDHC1 eMMC, USDHC2 microSD, USDHC3 MAYA-W260 Wi-Fi (SDIO)
+ *   - LPUART6 MAYA-W260 Bluetooth
+ *   - ENETC0/1 RGMII (DP83867), ENETC2 2500BASE-X (RTL8251B)
+ *   - FlexCAN1, FlexCAN2
+ *   - PCIe-A, PCIe-B (root complex)
+ *   - USB2 host, USB3 host
  *   - LVDS0 -> IT62633 -> HDMI-A
- *   - Only the I2C/GPIO dependencies required by the above
- *   - Test-only fixed eth0 MAC in DTS (does not use NVMEM for Ethernet)
+ *   - Cortex-M7 remoteproc, VPU
  *
- * Other board entries are intentionally retained and disabled.
+ * EVK nodes that are not populated on this board are kept disabled, so
+ * NXP overlays that reference their labels still build.
  */
 
 /dts-v1/;
@@ -36,8 +40,7 @@
 #define BRD_SM_CTRL_BUTTON		0x8004	/*!< PCAL6408A-7 */
 
 / {
-	model = "VVDN custom i.MX95 19X19 LVDS-HDMI SD USB PCIe bring-up board";
-	vvdn,network-dt-revision = "20261023-diag-enetc1-phy3-candidate";
+	model = "VVDN i.MX95 SMARC SOM";
 	compatible = "fsl,imx95-19x19-evk", "fsl,imx95";
 
 	aliases {
@@ -45,10 +48,10 @@
 		mmc1 = &usdhc2;
 		mmc2 = &usdhc3;
 		serial0 = &lpuart1;
-		serial1 = &lpuart3; /* RS485               -> /dev/ttyLP1 */
-		serial2 = &lpuart8; /* RS232               -> /dev/ttyLP2 */
-		can0 = &flexcan1;   /* CAN 0               -> can0 */
-		can1 = &flexcan2;   /* CAN 0               -> can0 */
+		serial1 = &lpuart3; /* RS485 -> /dev/ttyLP1 */
+		serial2 = &lpuart8; /* RS232 -> /dev/ttyLP2 */
+		can0 = &flexcan1;   /* CAN 0 -> can0 */
+		can1 = &flexcan2;   /* CAN 1 -> can1 */
 		ethernet0 = &enetc_port0;
 		ethernet1 = &enetc_port1;
 	};
@@ -64,7 +67,6 @@
 		 * and release it before USDHC3 enumerates the MAYA-W260.
 		 */
 		reset-gpios = <&wifi_ioexp 8 GPIO_ACTIVE_LOW>;
-	//	post-power-on-delay-ms = <20000>;
 		post-power-on-delay-ms = <100>;
 		power-off-delay-us = <50>;
 	};
@@ -379,8 +381,6 @@
 		regulator-name = "aqr-stby";
 		regulator-min-microvolt = <3300000>;
 		regulator-max-microvolt = <3300000>;
-	//	gpio = <&i2c5_gpio_expander_21 1 GPIO_ACTIVE_HIGH>;
-	////	enable-active-high;
 	};
 
 	reg_aqr_en: regulator-aqr-en {
@@ -390,8 +390,6 @@
 		regulator-min-microvolt = <3300000>;
 		regulator-max-microvolt = <3300000>;
 		vin-supply = <&reg_aqr_stby>;
-		//gpio = <&i2c5_gpio_expander_21 0 GPIO_ACTIVE_HIGH>;
-		//enable-active-high;
 	};
 
 	reg_si5332_stby: regulator-si5332-stby {
@@ -454,9 +452,9 @@
  * Schematic-verified path:
  *   i.MX95 LVDS0_CLK/D0..D3 -> SMARC LVDS0 -> carrier LVDS_RX*0 ->
  *   IT62633 link-0 / RXCLK0.  Keep channel@0 + ldb0_phy.
- * IT62633 is configured for JEIDA 24-bit, matching the working i.MX94
- * implementation.  Endpoint numbering is:
- * LDB output port@1 -> IT62633 input port@0 -> HDMI output port@2.
+ * IT62633 is configured for JEIDA 24-bit, as on the VVDN i.MX94 SOM.
+ * Endpoints: LDB output port@1 -> IT62633 input port@0 -> HDMI output
+ * port@2.
  */
 &ldb {
 	#address-cells = <1>;
@@ -467,8 +465,7 @@
 	 * The i.MX95 LDB serializes 7 bits per LVDS clock, therefore set:
 	 *   LDBPLL     = 7 x 148.5 MHz = 1.0395 GHz
 	 *   LDBPLL_VCO = 4 x LDBPLL    = 4.158 GHz
-	 * This matches the
-	 * known-working i.MX94 configuration.
+	 * These are the same rates as on the VVDN i.MX94 SOM.
 	 */
 	assigned-clocks = <&scmi_clk IMX95_CLK_LDBPLL_VCO>,
 			  <&scmi_clk IMX95_CLK_LDBPLL>;
@@ -513,7 +510,6 @@
 	pinctrl-0 = <&pinctrl_tpm3>;
 	status = "disabled";
 };
-
 
 &flexspi1 {
 	pinctrl-names = "default";
@@ -560,7 +556,6 @@
 		 * available for diagnostics/future out-of-band use.
 		 */
 	};
-
 
 	/*
 	 * Keep the original NXP EVK symbol for stock overlay compatibility.
@@ -718,7 +713,6 @@
 			};
 		};
 	};
-
 };
 
 /*
@@ -755,7 +749,7 @@
 	 *   SoC XSPI1_DATA2 / GPIO5_IO2 -> SMARC GPIO4/HDA_RST#
 	 *   -> SOM_LVDS_RST# -> carrier AND gate -> IT62633 SYSRST#.
 	 *
-	 * IRQ path (required by the known-working VVDN IT62633 driver):
+	 * IRQ path (not used, the driver polls; pin is muxed as GPIO):
 	 *   IT62633 INT# -> LVDS_INT_1V8 -> SMARC GPIO13
 	 *   -> SoC GPIO_IO33 / GPIO5_IO13.
 	 */
@@ -769,13 +763,8 @@
 
 		reset-gpios = <&gpio5 2 GPIO_ACTIVE_LOW>;
 
-		/*interrupt-parent = <&gpio5>;
-		interrupts = <13 IRQ_TYPE_LEVEL_LOW>;
-		interrupt-names = "intp";*/
-
 		pixel-clock-khz = <148500>;
 		data-mapping = "jeida-24";
-
 
 		ports {
 			#address-cells = <1>;
@@ -901,6 +890,7 @@
 	assigned-clock-rates = <3932160000>,
 			       <3612672000>, <393216000>,
 			       <361267200>, <49152000>;
+	/* Disabled: FlexCAN1 (CAN 0) uses the PDM pads */
 	status = "disabled";
 };
 
@@ -1070,11 +1060,7 @@
 &enetc_port0 {
 	/*
 	 * SOM Ethernet PHY1: TI DP83867IRRGZ, MDIO address 0.
-	 * Diagnostic RGMII timing configuration:
-	 *   - PHY inserts RX clock delay.
-	 *   - PHY inserts TX clock delay.
-	 * This is used to test the current symptom where RX frames reach the
-	 * i.MX95 but transmitted frames are not observed by the link partner.
+	 * rgmii-id: the PHY adds both the RX and TX clock delays (2 ns).
 	 */
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_enetc0>;
@@ -1100,11 +1086,12 @@
 };
 
 /*
- * SOM PHY2 (U24 DP83867): MDIO addr 1, ENET2/RGMII-to-ENETC1.
+ * SOM PHY2 (U24 DP83867): MDIO addr 3 (see netc_emdio), ENET2/RGMII-to-ENETC1.
  * The SOM schematic (Ethernet PHY2, sheet 17) shows a local 1.8 V
  * pull-up/RC on ETH1_RST# and its IRQ on SOM PCAL6416 P02.
- * No direct SoC reset or interrupt GPIO has been verified; poll PHY.
- * PHY strap: TX skew 0 ns, RX skew 2 ns => rgmii-rxid.
+ * No direct SoC reset or interrupt GPIO is used; the PHY is polled.
+ * rgmii-id: the PHY adds both the RX and TX clock delays (2 ns), which
+ * overrides the strap setting (TX 0 ns, RX 2 ns).
  */
 &enetc_port1 {
 	pinctrl-names = "default";
@@ -1122,23 +1109,17 @@
 };
 
 /*
- * Carrier U29 RTL8251B 5GbE, MDIO address 4 (assembled-board value).
- * Carrier sheet 15: USXGMII differential link, shared management MDIO,
- * ETH3_RST# via SERDES_ETH3_RST# on SMARC S77/PCIE_C_RST#;
- * SOM PCAL6408 U20 @ I2C 0x21, P3 drives this reset (GPIO offset 3).
- * The carrier also provides a hardware 3.3-V pull-up through R430.
- * ETH3_INT# via SMARC P119 GPIO11 is not assigned without a verified
- * i.MX95 GPIO mux => default PHY polling.
- *
- * 5 Gbps requires RTL8251B host interface configured for USXGMII and
- * i.MX95 ENETC4/XPCS USXGMII support; DTS alone does not program PHY
- * vendor SerDes registers or enable missing driver capabilities.
+ * Carrier U29 RTL8251B, MDIO address 4, shared management MDIO.
+ * Host interface: 2500BASE-X; the PHY adapts lower link speeds with
+ * pause frames (see the RTL8251B kernel patches in this layer).
+ * ETH3_RST#: SOM PCAL6408 U20 @ I2C 0x21, P3 -> SMARC S77 (PCIE_C_RST#),
+ * with a 3.3 V pull-up (R430) on the carrier; driven by netc_emdio.
+ * ETH3_INT# (SMARC P119 GPIO11) is not used; the PHY is polled.
  */
 &enetc_port2 {
 	phy-handle = <&vvdn_rtl8251b_phy>;
 	phy-mode = "2500base-x";
 	max-speed = <2500>;
-	//managed = "in-band-status";
 	/delete-property/ managed;
 	/delete-property/ serdes-supply;
 	/* Development-only MAC; provision uniquely for each shipping SOM. */
@@ -1153,7 +1134,6 @@
 	status = "okay";
 };
 
-
 &netcmix_blk_ctrl {
 	status = "okay";
 };
@@ -1162,23 +1142,23 @@
 	status = "okay";
 };
 
-
 &netc_emdio {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_emdio>;
 	#address-cells = <1>;
 	#size-cells = <0>;
-//	reset-gpios = <&i2c4_gpio_expander_21 3 GPIO_ACTIVE_LOW>;
-//	reset-delay-us = <500000>;		/* 500 ms in reset */
-//	reset-post-delay-us = <100000>;	/* 100 ms settle before PHY scan */
 	status = "okay";
-	/* Release/pulse ETH3_RST# (U20 P3) BEFORE Clause 45 PHY ID scan */
+
+	/*
+	 * Pulse ETH3_RST# (U20 P3) before the PHY scan. The reset is on the
+	 * bus, not on the PHY node, so the RTL8251B is out of reset before
+	 * its Clause 45 ID is read.
+	 */
 	reset-gpios = <&i2c4_gpio_expander_21 3 GPIO_ACTIVE_LOW>;
 	reset-delay-us = <50000>;       /* 50 ms assert pulse */
 	reset-post-delay-us = <300000>; /* 300 ms for RTL8251B MCU + SerDes boot */
-//	status = "okay";
 
-	/* Probe PHY 4 first; do NOT duplicate reset-gpios here */
+	/* Carrier U29 RTL8251B */
 	vvdn_rtl8251b_phy: ethernet-phy@4 {
 		compatible = "ethernet-phy-ieee802.3-c45";
 		reg = <0x04>;
@@ -1186,16 +1166,8 @@
 	};
 
 	/*
-	 * Diagnostic-safe PHY declaration for first MDIO bring-up.
-	 *
-	 * The running image showed the ENETC MDIO PCI function
-	 * (0003:01:00.0) stuck in deferred probe and no NETC MDIO bus
-	 * registered under /sys/class/mdio_bus.  Keep the PHY child
-	 * intentionally minimal so MDIO bus creation does not depend on
-	 * GPIO reset/pinctrl or an exact PHY-ID compatible string.
-	 *
-	 * Hardware ETH0_RST# is already measured deasserted (high), so
-	 * Linux reset control is not required for this isolation build.
+	 * SOM U9 DP83867 (ENETC0). ETH0_RST# is held deasserted by hardware,
+	 * so no reset GPIO is needed.
 	 */
 	ethphy0: ethernet-phy@0 {
 		compatible = "ethernet-phy-id2000.a231", "ethernet-phy-ieee802.3-c22";
@@ -1208,30 +1180,16 @@
 	};
 
 	/*
-	 * DIAGNOSTIC ONLY: raw MDIO scan returned DP83867 ID 0x2000a231
-	 * at address 3, whereas the SOM drawing specifies address 1.
-	 * Do not use this mapping in production until physical PHY identity
-	 * (U9 vs U24) and strap resistor population are verified.
+	 * SOM U24 DP83867 (ENETC1). An MDIO scan finds the DP83867
+	 * (ID 0x2000a231) at address 3, while the SOM drawing shows address 1.
+	 * Verify the PHY identity (U9 vs U24) and the strap resistors before
+	 * production. Reset is through the SOM RC pull-up.
 	 */
 	vvdn_dp83867_phy1: ethernet-phy@3 {
 		reg = <3>;
 		ti,rx-internal-delay = <DP83867_RGMIIDCTL_2_00_NS>;
 		ti,tx-internal-delay = <DP83867_RGMIIDCTL_2_00_NS>;
-	//	ti,fifo-depth = <DP83867_PHYCR_FIFO_DEPTH_4_B_NIB>;
-		/* Reset through SOM RC pull-up, not a Linux GPIO. */
 	};
-
-	/* Carrier U29 RTL8251B: strap address 0x04 confirmed by user. */
-//	vvdn_rtl8251b_phy: ethernet-phy@4 {
-//		compatible = "ethernet-phy-ieee802.3-c45";
-//		reg = <0x04>;
-		/* SOM U20 PCAL6408 @0x21 P3 -> SMARC S77 -> ETH3_RST#. */
-//		reset-gpios = <&i2c4_gpio_expander_21 3 GPIO_ACTIVE_LOW>;
-//		reset-assert-us = <50000>;
-  //      	reset-deassert-us = <500000>;
-//		realtek,disable-phyad0;
-		/* Interrupt is polled; ETH3_INT# Linux pinmux is not verified. */
-//	};
 };
 
 &usb2 {
@@ -1319,9 +1277,7 @@
 	status = "okay";
 };
 
-/* =========================================================================
- * 3. ENABLED: RS232 on LPUART8 (SMARC S2 / S1)
- * ========================================================================= */
+/* RS232: SMARC S2 (TX) / S1 (RX) on GPIO_IO12 / GPIO_IO13 */
 &lpuart8 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_uart8>;
@@ -1333,9 +1289,7 @@
 	status = "okay";
 };
 
-/* =========================================================================
- * 4. ENABLED: CAN 0 on FlexCAN1 (SMARC P143 / P144)
- * ========================================================================= */
+/* CAN 0: SMARC P143 / P144 on PDM_CLK / PDM_BIT_STREAM0 */
 &flexcan1 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_flexcan1>;
@@ -1362,33 +1316,16 @@
 	status = "okay";
 };
 
-
+/* MAYA-W260 Bluetooth (HCI UART) */
 &lpuart6 {
-        pinctrl-names = "default";
-        pinctrl-0 = <&pinctrl_uart6>;
-        status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_uart6>;
+	status = "okay";
 
-        bluetooth {
-                compatible = "nxp,88w8987-bt";
-        };
-
-};
-
-
-
-/* Ensure PDM mic controller is disabled so CAN0 owns the PDM pads */
-&micfil {
-	status = "disabled";
-};
-
-/*&gpio2 {
-	rs485-de-re-hog {
-		gpio-hog;
-		gpios = <2 GPIO_ACTIVE_HIGH>;
-		output-low;
-		line-name = "rs485_de_re";
+	bluetooth {
+		compatible = "nxp,88w8987-bt";
 	};
-};*/
+};
 
 &scmi_iomuxc {
 
@@ -1981,5 +1918,3 @@
 	boot = <&vpu_boot>;
 	sram = <&sram1>;
 };
-
-
