@@ -41,17 +41,18 @@ there from `tools/vvdn-imx-setup.sh`):
 The script:
 
 1. Asks for the VVDN SOM model.
-2. Asks for the image (press Enter for `core-image-minimal`):
-   `core-image-minimal`, `imx-image-core`, `imx-image-multimedia` or
-   `imx-image-full`.
+2. Asks for the image (press Enter for `core-image-weston`):
+   `core-image-weston` (Weston desktop) or `core-image-minimal`
+   (console only).
 3. Creates `build-<machine>` with the NXP setup script, which asks you to
    accept the NXP EULA (see below). If the build directory already exists,
    it only sets up the environment again.
 4. Adds the `meta-vvdn-imx` layer to `conf/bblayers.conf`.
 5. Asks whether to start the build, then runs `bitbake <image>`.
 
-The default distro is `fsl-imx-xwayland`; set `DISTRO` before running the
-script to use another one. Images are written to
+The default distro is `vvdn-imx-xwayland` (`conf/distro/`): NXP's
+`fsl-imx-xwayland` without Qt, Xen and Jailhouse. Set `DISTRO` before
+running the script to use another one. Images are written to
 `build-<machine>/tmp/deploy/images/<machine>/`.
 
 To build again later in a new shell:
@@ -59,7 +60,7 @@ To build again later in a new shell:
 ```
 . ./vvdn-imx-setup.sh            # choose the same model, or
 . ./setup-environment build-imx95-vvdn-som
-bitbake core-image-minimal
+bitbake core-image-weston
 ```
 
 ## NXP EULA

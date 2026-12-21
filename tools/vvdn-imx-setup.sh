@@ -22,13 +22,11 @@ VVDN_MODELS=(
 # Images offered to the user:  "<image recipe>|<description>"
 # The first entry is the default.
 VVDN_IMAGES=(
+    "core-image-weston|Weston (Wayland) desktop"
     "core-image-minimal|Minimal console image"
-    "imx-image-core|Core image: basic graphics"
-    "imx-image-multimedia|Multimedia image: graphics and multimedia, no Qt6"
-    "imx-image-full|Full image: graphics, multimedia, Qt6, machine learning"
 )
 
-VVDN_DISTRO="${DISTRO:-fsl-imx-xwayland}"
+VVDN_DISTRO="${DISTRO:-vvdn-imx-xwayland}"
 VVDN_LAYER="meta-vvdn-imx"
 
 # ------------------------------------------------------------------
