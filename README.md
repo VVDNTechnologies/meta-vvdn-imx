@@ -41,9 +41,9 @@ there from `tools/vvdn-imx-setup.sh`):
 The script:
 
 1. Asks for the VVDN SOM model.
-2. Asks for the image (press Enter for `core-image-weston`):
-   `core-image-weston` (Weston desktop) or `core-image-minimal`
-   (console only).
+2. Asks for the image (press Enter for `vvdn-image-weston`):
+   `vvdn-image-weston` (Weston desktop, `recipes-core/images/`) or
+   `core-image-minimal` (console only).
 3. Creates `build-<machine>` with the NXP setup script, which asks you to
    accept the NXP EULA (see below). If the build directory already exists,
    it only sets up the environment again.
@@ -60,7 +60,7 @@ To build again later in a new shell:
 ```
 . ./vvdn-imx-setup.sh            # choose the same model, or
 . ./setup-environment build-imx95-vvdn-som
-bitbake core-image-weston
+bitbake vvdn-image-weston
 ```
 
 ## NXP EULA

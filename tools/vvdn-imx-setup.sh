@@ -22,7 +22,7 @@ VVDN_MODELS=(
 # Images offered to the user:  "<image recipe>|<description>"
 # The first entry is the default.
 VVDN_IMAGES=(
-    "core-image-weston|Weston (Wayland) desktop"
+    "vvdn-image-weston|VVDN Weston (Wayland) desktop image"
     "core-image-minimal|Minimal console image"
 )
 
