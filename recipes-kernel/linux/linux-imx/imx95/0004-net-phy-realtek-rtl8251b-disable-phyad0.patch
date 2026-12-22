@@ -1,0 +1,56 @@
+From: srinavamani <srinavamani.a@vvdntech.in>
+Subject: [PATCH] net: phy: realtek: RTL8251B option to disable PHYAD0 response
+
+The RTL8251B answers on MDIO broadcast address 0 by default, which
+clashes with the DP83867 PHY at address 0 on the same MDIO bus. When
+the device tree node has "realtek,disable-phyad0", clear bit 13 of
+MMD 31 register 0xa430 so that the PHY answers only on its own
+address.
+
+It is done in probe, so that it takes effect before the PHY at
+address 0 is used, and again in rtl8251b_config_init(), because a PHY
+reset or resume restores the default.
+
+Upstream-Status: Inappropriate [VVDN board specific]
+Signed-off-by: srinavamani <srinavamani.a@vvdntech.in>
+---
+diff --git a/drivers/net/phy/realtek/realtek_main.c b/drivers/net/phy/realtek/realtek_main.c
+index f6dda54..809a2e5 100644
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -1207,6 +1207,18 @@ static int rtl822x_write_mmd(struct phy_device *phydev, int devnum, u16 regnum,
+ 
+ static int rtl822x_probe(struct phy_device *phydev)
+ {
++	struct device *dev = &phydev->mdio.dev;
++	int ret;
++
++	/* Stop answering on MDIO address 0 as early as possible, before the
++	 * PHY at address 0 on the same bus is used (MMD 31, 0xa430, bit 13).
++	 */
++	if (of_property_read_bool(dev->of_node, "realtek,disable-phyad0")) {
++		ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, 0xa430, BIT(13));
++		if (ret < 0)
++			return ret;
++	}
++
+ 	if (IS_ENABLED(CONFIG_REALTEK_PHY_HWMON) &&
+ 	    phydev->phy_id != RTL_GENERIC_PHYID)
+ 		return rtl822x_hwmon_init(phydev);
+@@ -1327,8 +1339,16 @@ static int rtl8251b_config_init(struct phy_device *phydev)
+ 							   RTL8251B_SDS_2500BASEX_RA) },
+ 		{ RTL8251B_VND1_SDS_OPT5, RTL8251B_SDS_2500BASEX_RA },
+ 	};
++	struct device *dev = &phydev->mdio.dev;
+ 	int i, ret;
+ 
++	/* Apply again here, as a PHY reset or resume restores the default */
++	if (of_property_read_bool(dev->of_node, "realtek,disable-phyad0")) {
++		ret = phy_clear_bits_mmd(phydev, MDIO_MMD_VEND2, 0xa430, BIT(13));
++		if (ret < 0)
++			return ret;
++	}
++
+ 	if (phydev->interface != PHY_INTERFACE_MODE_2500BASEX) {
+ 		phydev_warn(phydev, "host interface %s not supported, only 2500base-x\n",
+ 			    phy_modes(phydev->interface));

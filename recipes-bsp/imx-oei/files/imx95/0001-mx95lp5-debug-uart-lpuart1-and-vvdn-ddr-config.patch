@@ -1,0 +1,36 @@
+From: srinavamani <srinavamani.a@vvdntech.in>
+Subject: [PATCH] mx95lp5: use LPUART1 for debug and VVDN DDR timing
+
+On the VVDN i.MX95 SOM the debug console is on LPUART1, not LPUART2
+as on the EVK, so move the OEI debug UART to LPUART1.
+
+Also make the VVDN Rayson 8 GB LPDDR5 6400 MT/s timing the default
+DDR configuration for the mx95lp5 board. The timing file is added by
+0002-mx95lp5-add-vvdn-rayson-8gb-6400-lpddr5-timing.patch.
+
+Upstream-Status: Inappropriate [VVDN board specific]
+Signed-off-by: srinavamani <srinavamani.a@vvdntech.in>
+---
+diff --git a/boards/mx95lp5/config_board.h b/boards/mx95lp5/config_board.h
+index 31afdb3..ca75496 100644
+--- a/boards/mx95lp5/config_board.h
++++ b/boards/mx95lp5/config_board.h
+@@ -52,7 +52,7 @@
+ /* Defines */
+ 
+ /*! Config for UART instance */
+-#define BOARD_DEBUG_UART_INSTANCE    2U
++#define BOARD_DEBUG_UART_INSTANCE    1U
+ /*! Config for UART baudrate */
+ #define BOARD_DEBUG_UART_BAUDRATE    115200U
+ 
+diff --git a/boards/mx95lp5/ddr/Makefile b/boards/mx95lp5/ddr/Makefile
+index 8b3a0e3..2edfaa7 100644
+--- a/boards/mx95lp5/ddr/Makefile
++++ b/boards/mx95lp5/ddr/Makefile
+@@ -1,4 +1,4 @@
+-DDR_CONFIG ?= MIMX95_LPDDR5_EVK_19X19_6400MTS_FW2024.09_timing
++DDR_CONFIG ?= VVDN_IMX95_RAYSON_8GB_6400_timing
+ OBJS  += $(OUT)/$(DDR_CONFIG).o
+ 
+ VPATH += boards/mx95lp5/ddr

@@ -1,0 +1,43 @@
+From: srinavamani <srinavamani.a@vvdntech.in>
+Subject: [PATCH] drm/bridge: add Kconfig and Makefile entries for ITE IT62633
+
+Add the DRM_ITE_IT62633 Kconfig option and build ite-it62633.o when
+it is enabled.
+
+Upstream-Status: Inappropriate [VVDN board specific]
+Signed-off-by: srinavamani <srinavamani.a@vvdntech.in>
+---
+diff --git a/drivers/gpu/drm/bridge/Kconfig b/drivers/gpu/drm/bridge/Kconfig
+index c0322858b3c3..8c2496b1e74b 100644
+--- a/drivers/gpu/drm/bridge/Kconfig
++++ b/drivers/gpu/drm/bridge/Kconfig
+@@ -111,6 +111,17 @@ config DRM_ITE_IT6263
+ 	help
+ 	  ITE IT6263 LVDS to HDMI bridge chip driver.
+ 
++config DRM_ITE_IT62633
++	tristate "ITE IT62633 LVDS to HDMI bridge"
++	depends on OF
++	select DRM_DISPLAY_HDMI_STATE_HELPER
++	select DRM_DISPLAY_HELPER
++	select DRM_BRIDGE_CONNECTOR
++	select DRM_KMS_HELPER
++	select REGMAP_I2C
++	help
++	  ITE IT62633 LVDS to HDMI bridge chip driver.
++
+ config DRM_ITE_IT6505
+ 	tristate "ITE IT6505 DisplayPort bridge"
+ 	depends on OF
+diff --git a/drivers/gpu/drm/bridge/Makefile b/drivers/gpu/drm/bridge/Makefile
+index db425ccb11d0..97965c80b3ed 100644
+--- a/drivers/gpu/drm/bridge/Makefile
++++ b/drivers/gpu/drm/bridge/Makefile
+@@ -11,6 +11,7 @@ tda998x-y := tda998x_drv.o
+ obj-$(CONFIG_DRM_I2C_NXP_TDA998X) += tda998x.o
+ 
+ obj-$(CONFIG_DRM_ITE_IT6263) += ite-it6263.o
++obj-$(CONFIG_DRM_ITE_IT62633) += ite-it62633.o
+ obj-$(CONFIG_DRM_ITE_IT6505) += ite-it6505.o
+ obj-$(CONFIG_DRM_LONTIUM_LT8912B) += lontium-lt8912b.o
+ obj-$(CONFIG_DRM_LONTIUM_LT9211) += lontium-lt9211.o

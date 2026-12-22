@@ -1,0 +1,214 @@
+From: srinavamani <srinavamani.a@vvdntech.in>
+Subject: [PATCH] net: enetc4/xpcs/realtek: RTL8251B 2500BASE-X rate adaptor
+
+Support the carrier-board Realtek RTL8251B PHY on ENETC port 2 with a
+2500BASE-X host link and the PHY rate adaptor:
+
+- realtek: add rtl8251b_config_init() that sets the host SerDes to
+  2500BASE-X with rate adaptor for every copper speed, selects the
+  2500BASE-X SerDes mode and releases the SerDes reset. Report PAUSE
+  rate matching, use rtl822xb_read_status() and match the RTL8251B
+  PHY ID 0x001cc869 found on the board in addition to 0x001cc862.
+- enetc4: keep the MAC at 2.5G for 2500BASE-X, because the SerDes
+  stays at 2.5G whatever the copper speed is.
+- xpcs: list 100/1000BASE-T link modes for 2500BASE-X.
+
+Upstream-Status: Inappropriate [VVDN board specific]
+Signed-off-by: srinavamani <srinavamani.a@vvdntech.in>
+---
+diff --git a/drivers/net/ethernet/freescale/enetc/enetc4_pf.c b/drivers/net/ethernet/freescale/enetc/enetc4_pf.c
+index e459020..a1cb36f 100644
+--- a/drivers/net/ethernet/freescale/enetc/enetc4_pf.c
++++ b/drivers/net/ethernet/freescale/enetc/enetc4_pf.c
+@@ -1352,7 +1352,14 @@ static void enetc4_pl_mac_link_up(struct phylink_config *config,
+ 	bool hd_fc = false;
+ 
+ 	priv = netdev_priv(si->ndev);
+-	enetc4_set_port_speed(priv, speed);
++
++	/* With 2500BASE-X and a PHY rate adaptor (RTL8251B), the SerDes always
++	 * runs at 2.5G (3.125 Gbaud), whatever the copper speed is.
++	 */
++	if (interface == PHY_INTERFACE_MODE_2500BASEX)
++		enetc4_set_port_speed(priv, SPEED_2500);
++	else
++		enetc4_set_port_speed(priv, speed);
+ 
+ 	if (!phylink_autoneg_inband(mode) &&
+ 	    phy_interface_mode_is_rgmii(interface))
+diff --git a/drivers/net/pcs/pcs-xpcs.c b/drivers/net/pcs/pcs-xpcs.c
+index 6745549..14dfc0e 100644
+--- a/drivers/net/pcs/pcs-xpcs.c
++++ b/drivers/net/pcs/pcs-xpcs.c
+@@ -102,6 +102,10 @@ static const int xpcs_2500basex_features[] = {
+ 	ETHTOOL_LINK_MODE_Pause_BIT,
+ 	ETHTOOL_LINK_MODE_Asym_Pause_BIT,
+ 	ETHTOOL_LINK_MODE_Autoneg_BIT,
++	ETHTOOL_LINK_MODE_100baseT_Half_BIT,
++	ETHTOOL_LINK_MODE_100baseT_Full_BIT,
++	ETHTOOL_LINK_MODE_1000baseT_Half_BIT,
++	ETHTOOL_LINK_MODE_1000baseT_Full_BIT,
+ 	ETHTOOL_LINK_MODE_2500baseX_Full_BIT,
+ 	ETHTOOL_LINK_MODE_2500baseT_Full_BIT,
+ 	__ETHTOOL_LINK_MODE_MASK_NBITS,
+diff --git a/drivers/net/phy/realtek/realtek_main.c b/drivers/net/phy/realtek/realtek_main.c
+index c21844c..f6dda54 100644
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -129,6 +129,22 @@
+ #define RTL822X_VND1_SERDES_CTRL3_MODE_MASK		GENMASK(5, 0)
+ #define RTL822X_VND1_SERDES_CTRL3_MODE_SGMII			0x02
+ #define RTL822X_VND1_SERDES_CTRL3_MODE_2500BASEX		0x16
++#define RTL822X_VND1_SERDES_CTRL3_MODE_USXGMII			0x0d
++
++/* RTL8251B host SerDes per-copper-speed option registers (MMD 30 / VEND1).
++ * Each 8-bit field: bit 4 rate_adaptor_en, bits 3:0 sds_speed.
++ * Datasheet RTL8251B(I)-VB(M) rev 1.0, section 8.6.
++ */
++#define RTL8251B_VND1_SDS_OPT1				0x6973	/* [15:8] 5G-lite   [7:0] 5G   */
++#define RTL8251B_VND1_SDS_OPT2				0x6974	/* [15:8] 2.5G-lite [7:0] 2.5G */
++#define RTL8251B_VND1_SDS_OPT3				0x6975	/*                  [7:0] 1G   */
++#define RTL8251B_VND1_SDS_OPT4				0x6976	/* [15:8] 1G-lite   [7:0] 100M */
++#define RTL8251B_VND1_SDS_OPT5				0x6977	/*                  [7:0] 10M  */
++#define RTL8251B_SDS_RATE_ADAPTOR_EN			BIT(4)
++#define RTL8251B_SDS_SPEED_2500BASEX			0x5
++#define RTL8251B_SDS_2500BASEX_RA	(RTL8251B_SDS_RATE_ADAPTOR_EN | \
++					 RTL8251B_SDS_SPEED_2500BASEX)
++#define RTL8251B_SDS_PAIR(hi, lo)			(((hi) << 8) | (lo))
+ 
+ /* RTL822X_VND2_XXXXX registers are only accessible when phydev->is_c45
+  * is set, they cannot be accessed by C45-over-C22.
+@@ -164,6 +180,7 @@
+ #define RTL_8221B_VB_CG				0x001cc849
+ #define RTL_8221B_VM_CG				0x001cc84a
+ #define RTL_8251B				0x001cc862
++#define RTL_8251B_VB				0x001cc869
+ #define RTL_8261C				0x001cc890
+ 
+ /* RTL8211E and RTL8211F support up to three LEDs */
+@@ -1288,6 +1305,61 @@ static int rtl822xb_get_rate_matching(struct phy_device *phydev,
+ 	return RATE_MATCH_NONE;
+ }
+ 
++/* The RTL8251B powers up with its host SerDes in USXGMII. It does not use
++ * the RTL8221B option register (0x697a) or the 0x6a04/0x6f10/0x6f11 magic
++ * writes; the host mode is selected per copper speed in SDS_OPT1..5.
++ * Program every speed to 2500BASE-X with the PHY's rate adaptor enabled, so
++ * the SerDes stays at 3.125 Gbaud and the PHY sends PAUSE frames toward the
++ * MAC for copper speeds below 2.5G. 5G copper is not carried in this mode.
++ */
++static int rtl8251b_config_init(struct phy_device *phydev)
++{
++	static const struct {
++		u16 reg;
++		u16 val;
++	} seq[] = {
++		{ RTL8251B_VND1_SDS_OPT1, RTL8251B_SDS_PAIR(RTL8251B_SDS_2500BASEX_RA,
++							   RTL8251B_SDS_2500BASEX_RA) },
++		{ RTL8251B_VND1_SDS_OPT2, RTL8251B_SDS_PAIR(RTL8251B_SDS_2500BASEX_RA,
++							   RTL8251B_SDS_2500BASEX_RA) },
++		{ RTL8251B_VND1_SDS_OPT3, RTL8251B_SDS_2500BASEX_RA },
++		{ RTL8251B_VND1_SDS_OPT4, RTL8251B_SDS_PAIR(RTL8251B_SDS_2500BASEX_RA,
++							   RTL8251B_SDS_2500BASEX_RA) },
++		{ RTL8251B_VND1_SDS_OPT5, RTL8251B_SDS_2500BASEX_RA },
++	};
++	int i, ret;
++
++	if (phydev->interface != PHY_INTERFACE_MODE_2500BASEX) {
++		phydev_warn(phydev, "host interface %s not supported, only 2500base-x\n",
++			    phy_modes(phydev->interface));
++		return 0;
++	}
++
++	__set_bit(PHY_INTERFACE_MODE_2500BASEX, phydev->possible_interfaces);
++	phydev->rate_matching = RATE_MATCH_PAUSE;
++
++	for (i = 0; i < ARRAY_SIZE(seq); i++) {
++		ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, seq[i].reg, seq[i].val);
++		if (ret < 0)
++			return ret;
++	}
++
++	/* Host SerDes mode 2500BASE-X, then release the SerDes reset */
++	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, RTL822X_VND1_SERDES_CTRL3,
++			    0x8000 | RTL822X_VND1_SERDES_CTRL3_MODE_2500BASEX);
++	if (ret < 0)
++		return ret;
++
++	return phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x758b, 0x0005);
++}
++
++static int rtl8251b_get_rate_matching(struct phy_device *phydev,
++				      phy_interface_t iface)
++{
++	return iface == PHY_INTERFACE_MODE_2500BASEX ? RATE_MATCH_PAUSE :
++						       RATE_MATCH_NONE;
++}
++
+ static int rtl822x_get_features(struct phy_device *phydev)
+ {
+ 	int val;
+@@ -1326,7 +1398,7 @@ static int rtl822x_config_aneg(struct phy_device *phydev)
+ 
+ static void rtl822xb_update_interface(struct phy_device *phydev)
+ {
+-	int val;
++	int val, mode;
+ 
+ 	if (!phydev->link)
+ 		return;
+@@ -1336,13 +1408,22 @@ static void rtl822xb_update_interface(struct phy_device *phydev)
+ 	if (val < 0)
+ 		return;
+ 
+-	switch (val & RTL822X_VND1_SERDES_CTRL3_MODE_MASK) {
++	mode = val & RTL822X_VND1_SERDES_CTRL3_MODE_MASK;
++
++	switch (mode) {
+ 	case RTL822X_VND1_SERDES_CTRL3_MODE_2500BASEX:
+ 		phydev->interface = PHY_INTERFACE_MODE_2500BASEX;
+ 		break;
+ 	case RTL822X_VND1_SERDES_CTRL3_MODE_SGMII:
+ 		phydev->interface = PHY_INTERFACE_MODE_SGMII;
+ 		break;
++	default:
++		dev_warn_once(&phydev->mdio.dev,
++			      "unexpected host SerDes mode 0x%02x%s (SERDES_CTRL3=0x%04x)\n",
++			      mode,
++			      mode == RTL822X_VND1_SERDES_CTRL3_MODE_USXGMII ?
++			      " USXGMII (0x0d)" : "", val);
++		break;
+ 	}
+ }
+ 
+@@ -1572,6 +1653,7 @@ static int rtl_internal_nbaset_match_phy_device(struct phy_device *phydev,
+ 	case RTL_GENERIC_PHYID:
+ 	case RTL_8221B:
+ 	case RTL_8251B:
++	case RTL_8251B_VB:
+ 	case RTL_8261C:
+ 	case 0x001cc841:
+ 		break;
+@@ -1585,7 +1667,8 @@ static int rtl_internal_nbaset_match_phy_device(struct phy_device *phydev,
+ static int rtl8251b_c45_match_phy_device(struct phy_device *phydev,
+ 					 const struct phy_driver *phydrv)
+ {
+-	return rtlgen_is_c45_match(phydev, RTL_8251B, true);
++	return rtlgen_is_c45_match(phydev, RTL_8251B, true) ||
++	       rtlgen_is_c45_match(phydev, RTL_8251B_VB, true);
+ }
+ 
+ static int rtlgen_resume(struct phy_device *phydev)
+@@ -1933,9 +2016,11 @@ static struct phy_driver realtek_drvs[] = {
+ 		.match_phy_device = rtl8251b_c45_match_phy_device,
+ 		.name           = "RTL8251B 5Gbps PHY",
+ 		.probe		= rtl822x_probe,
++		.config_init    = rtl8251b_config_init,
++		.get_rate_matching = rtl8251b_get_rate_matching,
+ 		.get_features   = rtl822x_get_features,
+ 		.config_aneg    = rtl822x_config_aneg,
+-		.read_status    = rtl822x_read_status,
++		.read_status    = rtl822xb_read_status,
+ 		.suspend        = genphy_suspend,
+ 		.resume         = rtlgen_resume,
+ 		.read_page      = rtl821x_read_page,
